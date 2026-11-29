@@ -1143,5 +1143,173 @@ class AgentCoreUnitTest {
                 remoteVersionLabel = "main-10"
             )
         )
+        // main-11 (9594763) -> main-12 (>= 9594764) in-place upgrade check
+        assertTrue(
+            com.example.runtime.AppUpdateChecker.isRemoteNewer(
+                installedVersionCode = 9594763L,
+                installedVersionName = "1.0.main-11",
+                remoteVersionCode = 9594764L,
+                remoteVersionLabel = "main-12"
+            )
+        )
+    }
+
+    @Test
+    fun whatsAppTimeContext_antiBanCalculator_andDialects_workAcrossAllRanges() {
+        // 1. All 5 Bangladesh day phases
+        assertEquals(com.example.whatsapp.WaDayPhase.LATE_NIGHT, com.example.whatsapp.WaTimeContextHelper.classifyDayPhase(2))
+        assertEquals(com.example.whatsapp.WaDayPhase.MORNING, com.example.whatsapp.WaTimeContextHelper.classifyDayPhase(9))
+        assertEquals(com.example.whatsapp.WaDayPhase.AFTERNOON, com.example.whatsapp.WaTimeContextHelper.classifyDayPhase(14))
+        assertEquals(com.example.whatsapp.WaDayPhase.EVENING, com.example.whatsapp.WaTimeContextHelper.classifyDayPhase(17))
+        assertEquals(com.example.whatsapp.WaDayPhase.NIGHT, com.example.whatsapp.WaTimeContextHelper.classifyDayPhase(22))
+        val snap = com.example.whatsapp.WaTimeContextHelper.nowDhaka()
+        assertTrue(snap.dateKey.matches(Regex("""\d{4}-\d{2}-\d{2}""")))
+        assertTrue(snap.timeLabel.matches(Regex("""\d{2}:\d{2}""")))
+
+        // 2. All 6 Time-Lapse Categories
+        val now = 1_780_000_000_000L
+        assertEquals(com.example.whatsapp.WaTimeLapseCategory.NEW_CONTACT, com.example.whatsapp.WaTimeContextHelper.classifyTimeLapse(0L, now))
+        assertEquals(com.example.whatsapp.WaTimeLapseCategory.ACTIVE_CHAT, com.example.whatsapp.WaTimeContextHelper.classifyTimeLapse(now - 2 * 60_000L, now))
+        assertEquals(com.example.whatsapp.WaTimeLapseCategory.SHORT_BREAK, com.example.whatsapp.WaTimeContextHelper.classifyTimeLapse(now - 20 * 60_000L, now))
+        assertEquals(com.example.whatsapp.WaTimeLapseCategory.HOURS_GAP, com.example.whatsapp.WaTimeContextHelper.classifyTimeLapse(now - 5 * 3_600_000L, now))
+        assertEquals(com.example.whatsapp.WaTimeLapseCategory.DAYS_GAP, com.example.whatsapp.WaTimeContextHelper.classifyTimeLapse(now - 3 * 86_400_000L, now))
+        assertEquals(com.example.whatsapp.WaTimeLapseCategory.LONG_ABSENCE, com.example.whatsapp.WaTimeContextHelper.classifyTimeLapse(now - 10 * 86_400_000L, now))
+
+        // 3. Exponential Reconnect Backoff (2000 * 1.5^(attempt-1), capped at 30000ms)
+        assertEquals(2_000L, com.example.whatsapp.WaAntiBanCalculator.computeReconnectBackoffMs(1))
+        assertEquals(3_000L, com.example.whatsapp.WaAntiBanCalculator.computeReconnectBackoffMs(2))
+        assertEquals(30_000L, com.example.whatsapp.WaAntiBanCalculator.computeReconnectBackoffMs(10))
+
+        // 4. Human Reading & Typing Simulation & Bulk Delays
+        val seeded = kotlin.random.Random(42)
+        for (i in 0 until 20) {
+            val readDelay = com.example.whatsapp.WaAntiBanCalculator.humanReadingDelayMs(seeded)
+            assertTrue("Read delay out of range: $readDelay", readDelay in 800L..1800L)
+
+            val typingShort = com.example.whatsapp.WaAntiBanCalculator.humanTypingDelayMs(5, seeded)
+            assertTrue("Short typing delay out of range: $typingShort", typingShort in 1500L..2000L)
+
+            val typingLong = com.example.whatsapp.WaAntiBanCalculator.humanTypingDelayMs(500, seeded)
+            assertTrue("Long typing delay out of range: $typingLong", typingLong in 6500L..6920L)
+
+            val bulkDelay = com.example.whatsapp.WaAntiBanCalculator.randomBulkDelayMs(seeded)
+            assertTrue("Bulk delay out of range: $bulkDelay", bulkDelay in 45_000L..90_000L)
+        }
+
+        // 5. Cooldown overrides & Takeover pause check
+        assertEquals(3500L, com.example.whatsapp.WaAntiBanCalculator.effectiveDmCooldownMs(3500L, com.example.whatsapp.WaContactPolicy.NORMAL))
+        assertEquals(2000L, com.example.whatsapp.WaAntiBanCalculator.effectiveDmCooldownMs(3500L, com.example.whatsapp.WaContactPolicy.LONG_ENGAGE))
+        assertEquals(6000L, com.example.whatsapp.WaAntiBanCalculator.effectiveGroupCooldownMs(6000L, false))
+        assertEquals(3000L, com.example.whatsapp.WaAntiBanCalculator.effectiveGroupCooldownMs(6000L, true))
+        assertTrue(com.example.whatsapp.WaAntiBanCalculator.isTakeoverPaused(now + 60_000L, now))
+        assertTrue(!com.example.whatsapp.WaAntiBanCalculator.isTakeoverPaused(now - 1000L, now))
+
+        // 6. Dialects
+        assertEquals("Chittagong", com.example.whatsapp.WaDialectHelper.detectDistrictOrLanguage("ক্যান আচো আঁই চট্টগ্রাম আইছি"))
+        assertEquals("Sylhet", com.example.whatsapp.WaDialectHelper.detectDistrictOrLanguage("কিতা খবর ভাই ভালা নি"))
+        assertEquals("Banglish", com.example.whatsapp.WaDialectHelper.detectDistrictOrLanguage("kemon aso vai kothay acho"))
+        assertEquals("English", com.example.whatsapp.WaDialectHelper.detectDistrictOrLanguage("Please send me the invoice"))
+    }
+
+    @Test
+    fun whatsAppBrainPromptJsonFallbackAndZeroTokenMedia_workAccurately() {
+        val dhakaNight = com.example.whatsapp.WaDhakaClockSnapshot(
+            dateKey = "2026-11-29",
+            timeLabel = "02:15",
+            weekdayShort = "Sun",
+            hour24 = 2,
+            phase = com.example.whatsapp.WaDayPhase.LATE_NIGHT
+        )
+
+        val dmPrompt = com.example.whatsapp.WaBrainPromptBuilder.buildDmSystemPrompt(
+            basePersona = "Base",
+            chatName = "Sadia",
+            tone = com.example.whatsapp.WaTone.WITTY_FLIRTY,
+            policy = com.example.whatsapp.WaContactPolicy.LONG_ENGAGE,
+            dhaka = dhakaNight,
+            timeLapse = com.example.whatsapp.WaTimeLapseCategory.NEW_CONTACT,
+            detectedDialect = "Dhaka / Standard Bangla",
+            lastSummary = "",
+            firstGreetingTemplate = "হ্যালো! কেমন আছেন?",
+            ownerBoundaries = "টাকা ধার নিষেধ",
+            customTopicPrompt = "",
+            ownerMemoryLines = emptyList()
+        )
+        assertTrue(dmPrompt.contains("যুক্তি ও বুদ্ধিমত্তা"))
+        assertTrue(dmPrompt.contains("আবেগ ও হিউম্যান টাচ"))
+        assertTrue(dmPrompt.contains("পূর্ণ ইনবক্স ধারাবাহিকতা"))
+        assertTrue(dmPrompt.contains("টাইম-ল্যাপস ও সময় জ্ঞান"))
+        assertTrue(dmPrompt.contains("isLateNight=true"))
+        assertTrue(dmPrompt.contains("LONG_ENGAGE"))
+        assertTrue(dmPrompt.contains("হ্যালো! কেমন আছেন?"))
+        assertTrue(dmPrompt.contains("টাকা ধার নিষেধ"))
+
+        val parsedDm = com.example.whatsapp.WaBrainPromptBuilder.parseDmAiJson(
+            """```json
+            {"replyText":"এত রাতে এখনো ঘুমাওনি যে!","detectedDistrict":"Dhaka","noteSummary":"Call tomorrow at 10am","noteUrgency":"important"}
+            ```""".trimIndent()
+        )
+        assertEquals("এত রাতে এখনো ঘুমাওনি যে!", parsedDm?.replyText)
+        assertEquals("important", parsedDm?.noteUrgency)
+        assertEquals("Call tomorrow at 10am", parsedDm?.noteSummary)
+
+        val parsedGroup = com.example.whatsapp.WaBrainPromptBuilder.parseGroupAiJson(
+            """{"action":"reply_and_react","replyText":"আরে মিয়া ফাজলামি বাদ দাও 😂","reactionEmoji":"😂","shouldQuote":true}"""
+        )
+        assertEquals("reply_and_react", parsedGroup?.action)
+        assertEquals("😂", parsedGroup?.reactionEmoji)
+        assertEquals(true, parsedGroup?.shouldQuote)
+
+        // Hold policy offline fallback
+        val holdReply = com.example.whatsapp.WaBrainPromptBuilder.buildOfflineEmotionalFallback(
+            incomingBody = "ভাই কোথায়",
+            tone = com.example.whatsapp.WaTone.WARM_POLITE,
+            dhaka = dhakaNight,
+            timeLapse = com.example.whatsapp.WaTimeLapseCategory.ACTIVE_CHAT,
+            policy = com.example.whatsapp.WaContactPolicy.HOLD_WAIT,
+            firstGreetingTemplate = "হ্যালো"
+        )
+        assertTrue(holdReply.contains("ব্যস্ত আছি"))
+
+        // Zero-token media analysis
+        val storyMedia = com.example.whatsapp.WaZeroTokenMediaAnalyzer.analyze(
+            mediaType = "IMAGE",
+            width = 1080,
+            height = 1920,
+            durationSec = 0,
+            mimeType = "image/jpeg",
+            caption = "New selfie look",
+            stickerExif = "",
+            quotedText = "",
+            isStory = true
+        )
+        assertEquals("🔥", storyMedia.suggestedEmoji)
+        assertTrue(storyMedia.suggestedHumanReply.isNotBlank())
+    }
+
+    @Test
+    fun selfChatCopilotAndDotCommands_parseAllBanglaAndEnglishRules() {
+        assertEquals(com.example.whatsapp.WaSelfChatCommand.HelpMenu, com.example.whatsapp.WhatsAppSelfChatCopilotParser.parse("কমান্ড"))
+        assertEquals(com.example.whatsapp.WaSelfChatCommand.StatusReport, com.example.whatsapp.WhatsAppSelfChatCopilotParser.parse("স্ট্যাটাস"))
+        assertEquals(com.example.whatsapp.WaSelfChatCommand.ClearTakeovers, com.example.whatsapp.WhatsAppSelfChatCopilotParser.parse("টেকওভার ক্লিয়ার করো"))
+        assertEquals(com.example.whatsapp.WaSelfChatCommand.SetDailyLimit(150), com.example.whatsapp.WhatsAppSelfChatCopilotParser.parse("ডেইলি লিমিট 150 করো"))
+        assertEquals(com.example.whatsapp.WaSelfChatCommand.SetTone(com.example.whatsapp.WaTone.EXECUTIVE_FORMAL), com.example.whatsapp.WhatsAppSelfChatCopilotParser.parse("টোন ফর্মাল করো"))
+        assertEquals(com.example.whatsapp.WaSelfChatCommand.SetStoryMode("all"), com.example.whatsapp.WhatsAppSelfChatCopilotParser.parse("স্টোরি সবার করো"))
+        assertEquals(com.example.whatsapp.WaSelfChatCommand.SetAutoReply(true), com.example.whatsapp.WhatsAppSelfChatCopilotParser.parse("অটোরিপ্লাই অন"))
+        assertEquals(com.example.whatsapp.WaSelfChatCommand.SetGroupAi(false), com.example.whatsapp.WhatsAppSelfChatCopilotParser.parse("গ্রুপ এআই অফ করো"))
+        assertEquals(com.example.whatsapp.WaSelfChatCommand.SetAiBrain(false), com.example.whatsapp.WhatsAppSelfChatCopilotParser.parse("এআই ব্রেইন অফ"))
+        assertEquals(com.example.whatsapp.WaSelfChatCommand.MuteOneAllowOthers("01711223344"), com.example.whatsapp.WhatsAppSelfChatCopilotParser.parse("01711223344 এই নাম্বারে কোনো এসএমএস করবা না, বাকিগুলোতে করবা"))
+        assertEquals(com.example.whatsapp.WaSelfChatCommand.SetContactPolicy("01711223344", com.example.whatsapp.WaContactPolicy.HOLD_WAIT), com.example.whatsapp.WhatsAppSelfChatCopilotParser.parse("01711223344 কে হোল্ডে রাখো"))
+        assertEquals(com.example.whatsapp.WaSelfChatCommand.GroupSetAntiLink("Friends", true), com.example.whatsapp.WhatsAppSelfChatCopilotParser.parse("Friends গ্রুপে অ্যান্টি-লিংক অন করো"))
+        assertEquals(com.example.whatsapp.WaSelfChatCommand.GroupKickMember("Friends", "01711"), com.example.whatsapp.WhatsAppSelfChatCopilotParser.parse("Friends গ্রুপের 01711 কে কিক আউট করে দাও"))
+        assertEquals(com.example.whatsapp.WaSelfChatCommand.GroupMentionSay("Friends", "Rahim", "ভাই আসো"), com.example.whatsapp.WhatsAppSelfChatCopilotParser.parse("Friends গ্রুপে Rahim কে মেনশন করে বলো ভাই আসো"))
+        assertEquals(com.example.whatsapp.WaSelfChatCommand.DraftMessage("মিটিং রিমাইন্ডার"), com.example.whatsapp.WhatsAppSelfChatCopilotParser.parse("আমার জন্য একটা মেসেজ ড্রাফট করো মিটিং রিমাইন্ডার"))
+        assertEquals(com.example.whatsapp.WaSelfChatCommand.SendToTarget("01711", "হ্যালো"), com.example.whatsapp.WhatsAppSelfChatCopilotParser.parse("01711 কে পাঠাও হ্যালো"))
+        assertEquals(com.example.whatsapp.WaSelfChatCommand.CancelPendingDraft, com.example.whatsapp.WhatsAppSelfChatCopilotParser.parse("বাতিল"))
+
+        // Dot commands
+        assertEquals(com.example.whatsapp.WaCommandAction.ToggleAntiLink(enable = true, queryOnly = false), com.example.whatsapp.WaCommandParser.parse(".antilink delete on"))
+        assertEquals(com.example.whatsapp.WaCommandAction.ToggleGroupAi(enable = true, mode = "mention_only"), com.example.whatsapp.WaCommandParser.parse(".groupai mode mention"))
+        assertTrue(com.example.whatsapp.WaModerationDetector.containsLink("Check bit.ly/3xYz or instagram.com/test"))
     }
 }

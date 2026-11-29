@@ -30,7 +30,21 @@ data class WaIncomingMessage(
     val domMessageId: String = "",
     val sourceChannel: String = "WA_WEB", // WA_WEB or NOTIFICATION
     val recentContextLines: List<String> = emptyList(),
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = System.currentTimeMillis(),
+    val isMentioningMe: Boolean = false,
+    val isQuotingMe: Boolean = false,
+    val isStory: Boolean = false,
+    val posterJidOrName: String = "",
+    val mediaType: String = "NONE", // NONE, IMAGE, VIDEO, STICKER, AUDIO
+    val mediaWidth: Int = 0,
+    val mediaHeight: Int = 0,
+    val mediaDurationSec: Int = 0,
+    val mediaMime: String = "",
+    val stickerEmojiOrExif: String = "",
+    val quotedText: String = "",
+    val senderIsAdmin: Boolean = false,
+    val botIsGroupAdmin: Boolean = false,
+    val remoteJidHint: String = ""
 )
 
 data class WaSyncedChat(
@@ -55,14 +69,24 @@ data class WaRuntimeState(
     val scheduledSentCount: Int = 0,
     val lastLatencyMs: Long = 0L,
     val isGeneratingReply: Boolean = false,
-    val recentEvents: List<WaBotEvent> = emptyList()
+    val recentEvents: List<WaBotEvent> = emptyList(),
+    val dailyRepliesSent: Int = 0,
+    val dailyReplyLimit: Int = 120,
+    val unreadNotesCount: Int = 0,
+    val activeTakeoverCount: Int = 0,
+    val activeTone: String = "witty_flirty",
+    val groupAiEnabled: Boolean = true,
+    val aiBrainEnabled: Boolean = true,
+    val dhakaClockLabel: String = "",
+    val dhakaPhaseLabel: String = ""
 )
 
 sealed class WaCommandAction {
-    data class ToggleAntiLink(val enable: Boolean) : WaCommandAction()
+    data class ToggleAntiLink(val enable: Boolean, val queryOnly: Boolean = false) : WaCommandAction()
     data class ToggleAntiSticker(val enable: Boolean) : WaCommandAction()
     data class ToggleAntiForward(val enable: Boolean) : WaCommandAction()
-    data class ToggleAutoReply(val enable: Boolean) : WaCommandAction()
+    data class ToggleAutoReply(val enable: Boolean, val queryOnly: Boolean = false) : WaCommandAction()
+    data class ToggleGroupAi(val enable: Boolean? = null, val mode: String? = null, val queryOnly: Boolean = false) : WaCommandAction()
     data class ToggleCommands(val enable: Boolean) : WaCommandAction()
     data class AskAi(val query: String) : WaCommandAction()
     data class RunComputerTask(val taskPrompt: String) : WaCommandAction()
@@ -102,7 +126,7 @@ object WaChatKeyHelper {
 
 object WaModerationDetector {
     private val urlRegex = Regex(
-        """(https?://\S+|www\.\S+|wa\.me/\S+|chat\.whatsapp\.com/\S+|t\.me/\S+|bit\.ly/\S+|[a-z0-9-]+\.(com|net|org|io|xyz|bd|me|co|info|online|shop)/\S*)""",
+        """(https?://\S+|www\.\S+|wa\.me/\S+|chat\.whatsapp\.com/\S+|t\.me/\S+|bit\.ly/\S+|tinyurl\.com/\S+|youtu\.be/\S+|fb\.watch/\S+|(?:instagram\.com|tiktok\.com|facebook\.com|x\.com|twitter\.com)/\S+|[a-z0-9-]+\.(com|net|org|io|xyz|bd|me|co|info|online|shop|app|site|live|link)(?:/\S*)?\b)""",
         RegexOption.IGNORE_CASE
     )
 
@@ -243,7 +267,9 @@ object WaCommandParser {
         val argLower = arg.lowercase()
 
         fun parseOnOff(defaultValue: Boolean = true): Boolean {
-            return when (argLower) {
+            val tokens = argLower.split(Regex("\\s+")).filter { it.isNotBlank() }
+            val check = tokens.lastOrNull() ?: argLower
+            return when (check) {
                 "on", "enable", "enabled", "true", "1", "start", "চালু", "অন" -> true
                 "off", "disable", "disabled", "false", "0", "stop", "বন্ধ", "অফ" -> false
                 else -> defaultValue
@@ -252,7 +278,10 @@ object WaCommandParser {
 
         return when (cmd) {
             "antilink", "anti-link", "linkblock", "এন্টিলিংক" ->
-                WaCommandAction.ToggleAntiLink(parseOnOff(true))
+                WaCommandAction.ToggleAntiLink(
+                    enable = parseOnOff(true),
+                    queryOnly = argLower.isBlank()
+                )
 
             "antisticker", "anti-sticker", "stickerblock", "এন্টিস্টিকার" ->
                 WaCommandAction.ToggleAntiSticker(parseOnOff(true))
@@ -261,7 +290,27 @@ object WaCommandParser {
                 WaCommandAction.ToggleAntiForward(parseOnOff(true))
 
             "autoreply", "auto-reply", "automsg", "ai-reply", "bot", "অটোরিপ্লাই", "অটোমেসেজ" ->
-                WaCommandAction.ToggleAutoReply(parseOnOff(true))
+                WaCommandAction.ToggleAutoReply(
+                    enable = parseOnOff(true),
+                    queryOnly = argLower.isBlank()
+                )
+
+            "groupai", "group-ai", "গ্রুপএআই" -> {
+                val tokens = argLower.split(Regex("\\s+")).filter { it.isNotBlank() }
+                when {
+                    tokens.isEmpty() -> WaCommandAction.ToggleGroupAi(queryOnly = true)
+                    tokens.first() == "mode" && tokens.size >= 2 -> {
+                        val mappedMode = when (tokens[1]) {
+                            "smart", "smart_blend" -> "smart_blend"
+                            "mention", "mention_only" -> "mention_only"
+                            "active", "active_chat" -> "active_chat"
+                            else -> "smart_blend"
+                        }
+                        WaCommandAction.ToggleGroupAi(enable = true, mode = mappedMode)
+                    }
+                    else -> WaCommandAction.ToggleGroupAi(enable = parseOnOff(true))
+                }
+            }
 
             "mute" -> WaCommandAction.ToggleAutoReply(false)
             "unmute" -> WaCommandAction.ToggleAutoReply(true)
@@ -296,12 +345,13 @@ object WaCommandParser {
     fun helpText(): String = """
         🤖 *WhatsApp AI Bot Commands* (Owner-Only Secured • Prefix: `.` / `!` / `/`)
         • `.autoreply on` / `off` — এই চ্যাট/গ্রুপে AI অটো-রিপ্লাই চালু বা বন্ধ
-        • `.antilink on` / `off` — গ্রুপে কেউ লিংক দিলে অটো-ডিলিট চালু/বন্ধ
+        • `.groupai on` / `off` / `mode smart|mention|active` — গ্রুপ AI ও মোড সেট
+        • `.antilink delete on` / `off` — গ্রুপে কেউ লিংক দিলে অটো-ডিলিট চালু/বন্ধ
         • `.antisticker on` / `off` — গ্রুপে স্টিকার দিলে অটো-ডিলিট চালু/বন্ধ
         • `.antiforward on` / `off` — ফরওয়ার্ডেড স্প্যাম ডিলিট চালু/বন্ধ
-        • `.ai <প্রশ্ন>` — শুধুই Owner: সরাসরি AI ব্রেইনে প্রশ্ন ও উত্তর
+        • `.ai <প্রশ্ন>` / `.gemini <প্রশ্ন>` — সরাসরি Gemini AI থেকে উত্তর
         • `.cmd <কাজ>` — শুধুই Owner: AI Computer-এ সরাসরি টাস্ক চালানো
         • `.status` — বর্তমান গ্রুপ/চ্যাটের সব রুলস দেখা
-        • `.ping` — স্পিড ও লিংক স্ট্যাটাস চেক
+        • `.ping` — স্পিড ও অনলাইন স্ট্যাটাস চেক
     """.trimIndent()
 }

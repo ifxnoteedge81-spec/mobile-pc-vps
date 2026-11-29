@@ -259,7 +259,9 @@ class ExampleRobolectricTest {
       val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
       val bridge = com.example.whatsapp.WhatsAppWebBridge(context, scope, logger)
       val brain = com.example.ai.LocalMiniAiBrain(java.io.File(context.cacheDir, "wa_test_brain.json"))
-      val engine = com.example.whatsapp.WhatsAppBotEngine(context, scope, repo, settingsStore, router, bridge, brain)
+      val engine = com.example.whatsapp.WhatsAppBotEngine(
+        context, scope, repo, settingsStore, router, bridge, brain, enableHumanTypingDelays = false
+      )
 
       // 1. Unauthorized phone cannot run owner command
       engine.processIncomingMessage(
@@ -293,6 +295,42 @@ class ExampleRobolectricTest {
       assert(storedChat != null)
       assert(storedChat!!.autoReplyEnabled)
       assert(engine.state.value.recentEvents.none { it.kind == "FILTERED" })
+
+      // 3. Owner Manual Takeover pauses AI for external contact
+      engine.processIncomingMessage(
+        com.example.whatsapp.WaIncomingMessage(
+          chatName = "+880 1712-345678",
+          senderName = "You",
+          isGroup = false,
+          body = "আমি নিজেই কথা বলছি",
+          hasLink = false,
+          isSticker = false,
+          isFromMe = true,
+          sourceChannel = "WA_WEB"
+        )
+      )
+      val afterTakeover = repo.getWhatsAppChatByKey("dm::+880 1712-345678")
+      assert(afterTakeover!!.takeoverPausedUntil > System.currentTimeMillis())
+
+      // 4. Self-Chat Copilot ClearTakeovers resets pause with 0 AI tokens
+      engine.processIncomingMessage(
+        com.example.whatsapp.WaIncomingMessage(
+          chatName = "+8801700000000",
+          senderName = "You",
+          isGroup = false,
+          body = "টেকওভার ক্লিয়ার করো",
+          hasLink = false,
+          isSticker = false,
+          isFromMe = true,
+          sourceChannel = "WA_WEB"
+        )
+      )
+      val afterClear = repo.getWhatsAppChatByKey("dm::+880 1712-345678")
+      assertEquals(0L, afterClear!!.takeoverPausedUntil)
+
+      // Verify Room Migration 4->5 registration
+      assertEquals(4, com.example.storage.AppDatabase.MIGRATION_4_5.startVersion)
+      assertEquals(5, com.example.storage.AppDatabase.MIGRATION_4_5.endVersion)
     } finally {
       db.close()
     }

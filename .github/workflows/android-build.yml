@@ -84,7 +84,7 @@ jobs:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          PREV_CODE=$(python3 -c 'import json; print(int(json.load(open("site/downloads/version.json")).get("versionCode", 0)))' 2>/dev/null || echo 9582639)
+          PREV_CODE=$(python3 -c 'import json; print(max(9594763, int(json.load(open("site/downloads/version.json")).get("versionCode", 0))))' 2>/dev/null || echo 9594763)
           RAW_CODE=$(( ( $(date +%s) - 1700000000 ) / 10 + ${GITHUB_RUN_NUMBER:-1} ))
           MIN_NEXT=$(( PREV_CODE + 1 ))
           if [ "$RAW_CODE" -lt "$MIN_NEXT" ]; then
@@ -147,9 +147,9 @@ jobs:
               "sha256": sys.argv[6],
               "minAndroid": "Android 7.0 (API 24)",
               "changelog": [
-                  "WhatsApp Bot Fix: Instant Auto-Reply for Both Contacts & Unsaved Numbers via WA Web + Notification Quick-Reply",
-                  "Crash-Free 24/7 Background Survival: WebView Renderer Recovery & Safe Background Accessibility Handling",
-                  "Monotonic In-Place Upgrade Versioning (main-9 -> main-10+ without uninstall or data loss)"
+                  "WhatsApp Production Engine: Anti-Ban Human Typing, Dhaka Clock Sync, 4 Tones, BD Dialects & Offline Emotional Fallback",
+                  "Group AI 1st-Person Clone + Emoji Reactions + Admin-Safe Anti-Link Delete & Own-Number Self-Chat Copilot (0 Tokens)",
+                  "Story Responder & Zero-Token Media Reader + Monotonic In-Place Upgrade over main-11 (9594763)"
               ]
           }
           with open("site/downloads/version.json", "w") as f:

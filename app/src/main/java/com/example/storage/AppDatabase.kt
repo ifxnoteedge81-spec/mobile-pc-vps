@@ -20,7 +20,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         WhatsAppMessageEntity::class,
         WhatsAppScheduledMessageEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -129,6 +129,16 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `whatsapp_chats` ADD COLUMN `contactPolicy` TEXT NOT NULL DEFAULT 'normal'")
+                db.execSQL("ALTER TABLE `whatsapp_chats` ADD COLUMN `lastSummary` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `whatsapp_chats` ADD COLUMN `takeoverPausedUntil` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `whatsapp_chats` ADD COLUMN `groupAiMode` TEXT NOT NULL DEFAULT 'smart_blend'")
+                db.execSQL("ALTER TABLE `whatsapp_chats` ADD COLUMN `groupTargetConfigJson` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -136,7 +146,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "personal_ai_computer.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                     .also { INSTANCE = it }

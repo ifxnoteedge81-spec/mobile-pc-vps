@@ -56,6 +56,8 @@ class WhatsAppWebBridge(
     private var webView: WebView? = null
     private var attachedContainer: FrameLayout? = null
     private var observerBootstrapped = false
+    private var reconnectAttempts = 0
+    private var permanentDisconnect = false
 
     @Volatile
     private var listener: BridgeListener? = null
@@ -141,6 +143,7 @@ class WhatsAppWebBridge(
                     _linkStatus.value = WaLinkStatus.LOADING
                     _statusDetail.value = "WhatsApp Web background renderer recycled by Android — recovering safely..."
                     auditLogger.log("web.whatsapp.com", "WA Web Renderer Recycled", "Recovered without crash", 0L)
+                    scheduleTransientReconnect()
                     return true
                 }
             }
@@ -155,6 +158,26 @@ class WhatsAppWebBridge(
             wv.loadUrl(WA_WEB_URL)
         }
         return wv
+    }
+
+    private fun scheduleTransientReconnect() {
+        if (permanentDisconnect) return
+        if (reconnectAttempts >= WaAntiBanCalculator.MAX_RECONNECT_ATTEMPTS) {
+            _linkStatus.value = WaLinkStatus.ERROR
+            _statusDetail.value = "Reconnect paused after ${WaAntiBanCalculator.MAX_RECONNECT_ATTEMPTS} attempts. Tap Reload when network is back."
+            return
+        }
+        reconnectAttempts++
+        val delayMs = WaAntiBanCalculator.computeReconnectBackoffMs(reconnectAttempts)
+        scope.launch(Dispatchers.Main) {
+            delay(delayMs)
+            if (!permanentDisconnect && _linkStatus.value != WaLinkStatus.LINKED) {
+                val wv = ensureInitialized(loadIfNeeded = false)
+                _linkStatus.value = WaLinkStatus.LOADING
+                _statusDetail.value = "Reconnecting WhatsApp Web (attempt $reconnectAttempts/${WaAntiBanCalculator.MAX_RECONNECT_ATTEMPTS})..."
+                wv.loadUrl(WA_WEB_URL)
+            }
+        }
     }
 
     fun attachToContainer(container: FrameLayout) {
@@ -182,6 +205,7 @@ class WhatsAppWebBridge(
     }
 
     fun pulseKeepAlive() {
+        if (permanentDisconnect) return
         val wv = webView ?: return
         runCatching {
             wv.onResume()
@@ -202,6 +226,8 @@ class WhatsAppWebBridge(
 
     fun reloadSession() {
         scope.launch(Dispatchers.Main) {
+            permanentDisconnect = false
+            reconnectAttempts = 0
             observerBootstrapped = false
             val wv = ensureInitialized(loadIfNeeded = false)
             _linkStatus.value = WaLinkStatus.LOADING
@@ -212,6 +238,8 @@ class WhatsAppWebBridge(
 
     fun clearSessionAndRelink() {
         scope.launch(Dispatchers.Main) {
+            permanentDisconnect = false
+            reconnectAttempts = 0
             observerBootstrapped = false
             _pairingCode.value = ""
             _detectedOwnerPhone.value = ""
@@ -348,7 +376,50 @@ class WhatsAppWebBridge(
         Result.success(lines)
     }
 
-    suspend fun sendMessageToChat(chatName: String, message: String): Result<String> = withContext(Dispatchers.Main) {
+    suspend fun markChatRead(chatName: String): Boolean = withContext(Dispatchers.Main) {
+        val wv = webView ?: return@withContext false
+        if (_linkStatus.value != WaLinkStatus.LINKED) return@withContext false
+        val currentActive = _activeChatName.value.trim()
+        val samePhone = WaAccessGuard.looksLikePhoneTarget(chatName) && WaAccessGuard.phoneMatches(currentActive, chatName)
+        if (!currentActive.equals(chatName.trim(), ignoreCase = true) && !samePhone) {
+            openChatInternal(wv, chatName)
+        } else true
+    }
+
+    suspend fun setComposingPresence(chatName: String, composing: Boolean): Boolean = withContext(Dispatchers.Main) {
+        val wv = webView ?: return@withContext false
+        if (_linkStatus.value != WaLinkStatus.LINKED) return@withContext false
+        val js = if (composing) {
+            """
+            (function() {
+                const box = document.querySelector('#main footer [contenteditable="true"][data-tab], #main footer [contenteditable="true"], [data-testid="conversation-compose-box-input"]');
+                if (!box) return 'NO_BOX';
+                box.focus();
+                if (!(box.innerText || '').trim()) {
+                    box.dispatchEvent(new InputEvent('beforeinput', {bubbles:true, cancelable:true, inputType:'insertText', data:' '}));
+                    document.execCommand('insertText', false, ' ');
+                    setTimeout(() => { document.execCommand('delete', false, null); }, 120);
+                }
+                return 'COMPOSING';
+            })();
+            """.trimIndent()
+        } else {
+            """
+            (function() {
+                const box = document.querySelector('#main footer [contenteditable="true"][data-tab], #main footer [contenteditable="true"]');
+                if (box) box.blur();
+                return 'PAUSED';
+            })();
+            """.trimIndent()
+        }
+        evalJs(wv, js) != null
+    }
+
+    suspend fun sendMessageToChat(
+        chatName: String,
+        message: String,
+        quoteDomMessageId: String = ""
+    ): Result<String> = withContext(Dispatchers.Main) {
         val wv = webView ?: return@withContext Result.failure(IllegalStateException("WhatsApp Web not linked yet."))
         if (_linkStatus.value != WaLinkStatus.LINKED) {
             return@withContext Result.failure(IllegalStateException("WhatsApp Web is not linked yet."))
@@ -363,6 +434,32 @@ class WhatsAppWebBridge(
                 return@withContext Result.failure(IllegalStateException("Could not open chat '$chatName' in WhatsApp Web."))
             }
             delay(340)
+        }
+
+        if (quoteDomMessageId.isNotBlank()) {
+            val qEsc = JSONObject.quote(quoteDomMessageId)
+            val triggerQuoteJs = """
+                (function() {
+                    const row = document.querySelector('[data-id="' + $qEsc.replace(/"/g, '') + '"]');
+                    if (!row) return 'NO_ROW';
+                    row.dispatchEvent(new MouseEvent('mouseover', {bubbles:true}));
+                    const replyBtn = row.querySelector('[data-icon="reply"], [aria-label*="Reply" i]');
+                    if (replyBtn) { (replyBtn.closest('button,[role=button]') || replyBtn).click(); return 'QUOTED'; }
+                    const chev = row.querySelector('[data-icon="down-context"], [aria-label*="Context menu" i]');
+                    if (chev) {
+                        (chev.closest('button,[role=button]') || chev).click();
+                        setTimeout(() => {
+                            const items = Array.from(document.querySelectorAll('[role=menuitem], [role=button]'));
+                            const rItem = items.find(el => (el.innerText || '').trim().toLowerCase() === 'reply' || (el.innerText || '').trim() === 'উত্তর');
+                            if (rItem) rItem.click();
+                        }, 100);
+                        return 'QUOTED_MENU';
+                    }
+                    return 'NO_BTN';
+                })();
+            """.trimIndent()
+            val qRes = evalJs(wv, triggerQuoteJs).orEmpty()
+            if (qRes.contains("QUOTED")) delay(180)
         }
 
         val msgEsc = JSONObject.quote(message)
@@ -431,6 +528,184 @@ class WhatsAppWebBridge(
         } else {
             Result.failure(IllegalStateException("WhatsApp Web send failed: $sendRaw"))
         }
+    }
+
+    suspend fun sendReactionToMessage(
+        chatName: String,
+        domMessageId: String,
+        emoji: String
+    ): Result<String> = withContext(Dispatchers.Main) {
+        val wv = webView ?: return@withContext Result.failure(IllegalStateException("WhatsApp Web not linked"))
+        if (_linkStatus.value != WaLinkStatus.LINKED) {
+            return@withContext Result.failure(IllegalStateException("WhatsApp Web not linked"))
+        }
+        if (!_activeChatName.value.equals(chatName, ignoreCase = true)) {
+            openChatInternal(wv, chatName)
+            delay(260)
+        }
+        val idEsc = JSONObject.quote(domMessageId)
+        val emojiEsc = JSONObject.quote(emoji)
+        val jsOpen = """
+            (function() {
+                let row = $idEsc ? document.querySelector('[data-id="' + $idEsc.replace(/"/g, '') + '"]') : null;
+                if (!row) {
+                    const ins = Array.from(document.querySelectorAll('#main .message-in'));
+                    row = ins.length ? ins[ins.length - 1] : null;
+                }
+                if (!row) return 'NO_ROW';
+                row.dispatchEvent(new MouseEvent('mouseover', {bubbles:true}));
+                const reactBtn = row.querySelector('[data-icon="reactions-menu"], [aria-label*="React" i], [data-testid="reactions-menu"]');
+                if (!reactBtn) return 'NO_REACT_BTN';
+                (reactBtn.closest('button,[role=button]') || reactBtn).click();
+                return 'REACT_OPENED';
+            })();
+        """.trimIndent()
+        val opened = evalJs(wv, jsOpen)?.trim('"').orEmpty()
+        if (opened != "REACT_OPENED") {
+            return@withContext Result.failure(IllegalStateException(opened.ifBlank { "React button unavailable" }))
+        }
+        delay(200)
+        val jsPick = """
+            (function() {
+                const target = $emojiEsc;
+                const btns = Array.from(document.querySelectorAll('[role=dialog] button, [data-testid*="reaction"] button, [aria-label*="React" i] button, button[aria-label]'));
+                const hit = btns.find(b => (b.innerText || b.getAttribute('aria-label') || '').includes(target));
+                if (hit) { hit.click(); return 'REACTED'; }
+                return 'EMOJI_NOT_FOUND';
+            })();
+        """.trimIndent()
+        val picked = evalJs(wv, jsPick)?.trim('"').orEmpty()
+        return@withContext if (picked == "REACTED") Result.success("Reacted with $emoji")
+        else Result.failure(IllegalStateException(picked.ifBlank { "Emoji not found" }))
+    }
+
+    suspend fun sendGroupMentionMessage(
+        groupName: String,
+        mentionTarget: String,
+        message: String
+    ): Result<String> = withContext(Dispatchers.Main) {
+        val wv = webView ?: return@withContext Result.failure(IllegalStateException("WhatsApp Web not linked"))
+        if (_linkStatus.value != WaLinkStatus.LINKED) {
+            return@withContext Result.failure(IllegalStateException("WhatsApp Web not linked"))
+        }
+        if (!openChatInternal(wv, groupName)) {
+            return@withContext Result.failure(IllegalStateException("Group '$groupName' not found"))
+        }
+        delay(320)
+        val mentionEsc = JSONObject.quote("@${mentionTarget.trim().removePrefix("@")} ")
+        evalJs(
+            wv,
+            """
+            (function() {
+                const box = document.querySelector('#main footer [contenteditable="true"][data-tab], #main footer [contenteditable="true"]');
+                if (!box) return 'NO_BOX';
+                box.focus();
+                document.execCommand('insertText', false, $mentionEsc);
+                return 'TYPED_MENTION';
+            })();
+            """.trimIndent()
+        )
+        delay(280)
+        evalJs(
+            wv,
+            """
+            (function() {
+                const item = document.querySelector('[data-testid="mention-list"] [role=listitem], [role=listbox] [role=option]');
+                if (item) { item.click(); return 'PICKED'; }
+                return 'NO_PICKER';
+            })();
+            """.trimIndent()
+        )
+        delay(120)
+        val msgEsc = JSONObject.quote(message.trim())
+        val finalRaw = evalJs(
+            wv,
+            """
+            (function() {
+                const box = document.querySelector('#main footer [contenteditable="true"][data-tab], #main footer [contenteditable="true"]');
+                if (!box) return 'NO_BOX';
+                box.focus();
+                document.execCommand('insertText', false, $msgEsc);
+                const sendBtn = document.querySelector('[data-testid="send"], button[aria-label="Send" i], span[data-icon="send"]');
+                if (sendBtn) { (sendBtn.closest('button,[role=button]') || sendBtn).click(); return 'SENT'; }
+                return 'NO_SEND';
+            })();
+            """.trimIndent()
+        )?.trim('"').orEmpty()
+        return@withContext if (finalRaw == "SENT") Result.success("Mentioned $mentionTarget in $groupName")
+        else Result.failure(IllegalStateException("Mention send status: $finalRaw"))
+    }
+
+    suspend fun kickGroupMember(groupName: String, memberTarget: String): Result<String> = withContext(Dispatchers.Main) {
+        val wv = webView ?: return@withContext Result.failure(IllegalStateException("WhatsApp Web not linked"))
+        if (_linkStatus.value != WaLinkStatus.LINKED) {
+            return@withContext Result.failure(IllegalStateException("WhatsApp Web not linked"))
+        }
+        if (!openChatInternal(wv, groupName)) {
+            return@withContext Result.failure(IllegalStateException("Group '$groupName' not found in WhatsApp Web"))
+        }
+        delay(350)
+        evalJs(
+            wv,
+            """
+            (function() {
+                const hdr = document.querySelector('#main header [role=button], #main header span[title]');
+                if (hdr) hdr.click();
+            })();
+            """.trimIndent()
+        )
+        delay(450)
+        val targetEsc = JSONObject.quote(memberTarget.trim().lowercase())
+        val phoneTailEsc = JSONObject.quote(WaAccessGuard.extractPhoneDigits(memberTarget).takeLast(10))
+        val step1 = evalJs(
+            wv,
+            """
+            (function() {
+                const t = $targetEsc;
+                const tail = $phoneTailEsc;
+                const rows = Array.from(document.querySelectorAll('[data-testid="drawer-right"] [role=listitem], [data-testid="drawer-right"] [role=button]'));
+                const hit = rows.find(r => {
+                    const txt = (r.innerText || '').toLowerCase();
+                    if (txt.includes(t)) return true;
+                    return tail.length >= 8 && txt.replace(/[^0-9]/g, '').includes(tail);
+                });
+                if (!hit) return 'MEMBER_NOT_FOUND';
+                hit.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, cancelable:true}));
+                const menuBtn = hit.querySelector('[data-icon="down"], [data-icon="down-context"]');
+                if (menuBtn) menuBtn.click(); else hit.click();
+                return 'MEMBER_CLICKED';
+            })();
+            """.trimIndent()
+        )?.trim('"').orEmpty()
+        if (step1 != "MEMBER_CLICKED") {
+            return@withContext Result.failure(IllegalStateException("গ্রুপ মেম্বার '$memberTarget' খুঁজে পাওয়া যায়নি।"))
+        }
+        delay(260)
+        val step2 = evalJs(
+            wv,
+            """
+            (function() {
+                const items = Array.from(document.querySelectorAll('[role=menuitem], [role=button], li'));
+                const rm = items.find(el => {
+                    const txt = (el.innerText || '').trim().toLowerCase();
+                    return txt.startsWith('remove ') || txt === 'remove' || txt.includes('সরান');
+                });
+                if (!rm) return 'NOT_ADMIN_OR_NO_REMOVE';
+                rm.click();
+                setTimeout(() => {
+                    const okBtns = Array.from(document.querySelectorAll('[role=dialog] button'));
+                    const ok = okBtns.find(b => {
+                        const t = (b.innerText || '').trim().toLowerCase();
+                        return t === 'remove' || t === 'ok' || t === 'সরান';
+                    });
+                    if (ok) ok.click();
+                }, 220);
+                return 'REMOVE_TRIGGERED';
+            })();
+            """.trimIndent()
+        )?.trim('"').orEmpty()
+        return@withContext if (step2 == "REMOVE_TRIGGERED") Result.success("Removed '$memberTarget' from '$groupName'")
+        else Result.failure(IllegalStateException("কিক করা যায়নি: বট সম্ভবত গ্রুপ অ্যাডমিন নয় ($step2)।"))
     }
 
     suspend fun deleteOffendingMessage(chatName: String, domMessageId: String, bodyPreview: String): Result<String> =
@@ -693,8 +968,8 @@ class WhatsAppWebBridge(
                     if (!headerTitle) return;
                     const isGroup = !!document.querySelector('#main header [data-icon="default-group"]') || !!document.querySelector('#main .message-in [data-testid="author"]');
                     const inMsgs = Array.from(document.querySelectorAll('#main .message-in')).slice(-4);
-                    const outCmdMsgs = Array.from(document.querySelectorAll('#main .message-out')).slice(-2);
-                    const msgs = [...inMsgs, ...outCmdMsgs];
+                    const outMsgs = Array.from(document.querySelectorAll('#main .message-out')).slice(-2);
+                    const msgs = [...inMsgs, ...outMsgs];
                     const wasPrimed = !!window.__waActiveChatPrimed[headerTitle];
                     const pendingUnread = consumePendingUnreadFlag(headerTitle);
 
@@ -709,6 +984,9 @@ class WhatsAppWebBridge(
                         const isOut = m.classList.contains('message-out');
                         const rowWrap = m.closest('[data-id]') || m;
                         const domId = rowWrap.getAttribute('data-id') || '';
+                        if (domId.includes('@newsletter')) return;
+                        if (domId.includes('@broadcast') && !domId.includes('status@broadcast')) return;
+
                         const copyable = m.querySelector('.copyable-text');
                         const prePlain = copyable ? (copyable.getAttribute('data-pre-plain-text') || '') : '';
                         let sender = isOut ? 'You' : headerTitle;
@@ -719,20 +997,33 @@ class WhatsAppWebBridge(
                         }
 
                         const isSticker = !!m.querySelector('[data-testid="sticker"], img[alt*="sticker" i], canvas[aria-label*="sticker" i]');
+                        const imgEl = m.querySelector('img[src]');
+                        const vidEl = m.querySelector('video');
+                        const audEl = m.querySelector('[data-testid="audio-play"], audio, [data-icon="ptt-play"]');
+                        const mediaType = isSticker ? 'STICKER' : (vidEl ? 'VIDEO' : (imgEl && !isSticker ? 'IMAGE' : (audEl ? 'AUDIO' : 'NONE')));
+                        const mediaWidth = imgEl ? (imgEl.naturalWidth || 0) : (vidEl ? (vidEl.videoWidth || 0) : 0);
+                        const mediaHeight = imgEl ? (imgEl.naturalHeight || 0) : (vidEl ? (vidEl.videoHeight || 0) : 0);
+                        const stickerExif = isSticker ? (imgEl?.getAttribute('alt') || '') : '';
+                        const quotedText = (m.querySelector('[data-testid="quoted-message"]')?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120);
                         const isForwarded = (m.innerText || '').toLowerCase().includes('forwarded');
                         const linkEl = m.querySelector('a[href]');
                         const textNode = m.querySelector('.selectable-text');
                         let body = (textNode ? textNode.innerText : (linkEl ? linkEl.href : '')).trim();
-                        if (!body && isSticker && !isOut) body = '[Sticker]';
+                        if (!body && mediaType === 'STICKER') body = '[Sticker]';
+                        else if (!body && mediaType === 'IMAGE') body = '[Photo]';
+                        else if (!body && mediaType === 'VIDEO') body = '[Video]';
+                        else if (!body && mediaType === 'AUDIO') body = '[Audio]';
                         if (!body) return;
 
-                        // Outgoing messages are ONLY forwarded when Owner explicitly types a bot command (.ai, .cmd, .antilink, etc.)
-                        if (isOut && !/^[.!/][a-zA-Z\u0980-\u09FF]/.test(body)) return;
+                        const ownerDigits = lastOwnerPhoneSent || '';
+                        const mentionHitsOwner = !!(ownerDigits && body.replace(/[^0-9]/g, '').includes(ownerDigits.slice(-8))) ||
+                            body.toLowerCase().includes('@you') ||
+                            !!m.querySelector('[data-testid="quoted-message"] [data-testid="author"]')?.innerText?.toLowerCase()?.includes('you');
 
                         const key = headerTitle + '|' + (domId || (isOut ? 'out' : 'in')) + '|' + body.slice(0, 60);
                         if (seenMsgKeys.has(key)) return;
                         seenMsgKeys.add(key);
-                        if (seenMsgKeys.size > 400) {
+                        if (seenMsgKeys.size > 500) {
                             const first = seenMsgKeys.values().next().value;
                             seenMsgKeys.delete(first);
                         }
@@ -751,6 +1042,13 @@ class WhatsAppWebBridge(
                             isSticker: isSticker,
                             isForwarded: isForwarded,
                             domId: domId,
+                            mediaType: mediaType,
+                            mediaWidth: mediaWidth,
+                            mediaHeight: mediaHeight,
+                            stickerExif: stickerExif,
+                            quotedText: quotedText,
+                            isMentioningMe: mentionHitsOwner,
+                            isQuotingMe: !!quotedText,
                             context: contextRows
                         }));
                     });
@@ -797,6 +1095,10 @@ class WhatsAppWebBridge(
         @JavascriptInterface
         fun onLinkStatus(statusStr: String, detail: String) {
             val st = runCatching { WaLinkStatus.valueOf(statusStr) }.getOrDefault(WaLinkStatus.LOADING)
+            if (st == WaLinkStatus.LINKED) {
+                reconnectAttempts = 0
+                permanentDisconnect = false
+            }
             _linkStatus.value = st
             _statusDetail.value = detail
             listener?.onStatusChanged(st, detail)
@@ -842,6 +1144,7 @@ class WhatsAppWebBridge(
                 _activeChatName.value = chatName
                 val ctxArr = obj.optJSONArray("context")
                 val ctx = if (ctxArr != null) List(ctxArr.length()) { ctxArr.optString(it) } else emptyList()
+                val domId = obj.optString("domId", "")
                 listener?.onIncomingMessage(
                     WaIncomingMessage(
                         chatName = chatName,
@@ -853,9 +1156,18 @@ class WhatsAppWebBridge(
                         isForwarded = obj.optBoolean("isForwarded", false),
                         isFromMe = obj.optBoolean("isFromMe", false),
                         senderPhoneHint = obj.optString("senderPhone", ""),
-                        domMessageId = obj.optString("domId", ""),
+                        domMessageId = domId,
                         sourceChannel = "WA_WEB",
-                        recentContextLines = ctx
+                        recentContextLines = ctx,
+                        isMentioningMe = obj.optBoolean("isMentioningMe", false),
+                        isQuotingMe = obj.optBoolean("isQuotingMe", false),
+                        isStory = domId.contains("status@broadcast"),
+                        mediaType = obj.optString("mediaType", "NONE"),
+                        mediaWidth = obj.optInt("mediaWidth", 0),
+                        mediaHeight = obj.optInt("mediaHeight", 0),
+                        stickerEmojiOrExif = obj.optString("stickerExif", ""),
+                        quotedText = obj.optString("quotedText", ""),
+                        remoteJidHint = domId
                     )
                 )
             }

@@ -54,6 +54,21 @@ data class AppSettings(
     val waWhitelistOnlyMode: Boolean = true,
     val waOwnerOnlyCommands: Boolean = true,
     val waBotPersona: String = "You are a warm, smart, natural-sounding personal WhatsApp assistant replying on behalf of your owner. Speak like a real human friend or helpful assistant—never robotic, never say 'As an AI', and never write stiff bulleted essays for casual messages. Match the sender's language (natural Bangla, Banglish, or English) and stay concise and context-aware.",
+    val waAiBrainEnabled: Boolean = true,
+    val waTone: String = "witty_flirty", // witty_flirty, warm_polite, executive_formal, sharp_shut_down
+    val waDailyReplyLimit: Int = 120,
+    val waDmCooldownMs: Long = 3500L,
+    val waGroupCooldownMs: Long = 6000L,
+    val waStoryCooldownMs: Long = 900_000L,
+    val waTakeoverPauseMs: Long = 1_800_000L,
+    val waGroupAiEnabled: Boolean = true,
+    val waGroupAiMode: String = "smart_blend", // smart_blend, mention_only, active_chat
+    val waStoryWhitelistMode: String = "selected_only", // all, selected_only
+    val waStoryWhitelistContacts: String = "",
+    val waStoryCustomPrompt: String = "",
+    val waFirstGreetingTemplate: String = "হ্যালো! কেমন আছেন? কীভাবে সাহায্য করতে পারি?",
+    val waOwnerBoundaries: String = "বাসা বা রুম ভাড়া দেওয়া, টাকা ধার দেওয়া, বা অজানা কোনো ইনভেস্টমেন্ট অফার বিনয়ের সাথে সরাসরি না করে দিন।",
+    val waOwnerNotesJson: String = "[]",
     val voiceOwnerEmbeddingJson: String = "",
     val voiceSampleCount: Int = 0,
     val voiceMatchThreshold: Float = 0.78f,
@@ -95,6 +110,21 @@ class SettingsDataStore(private val context: Context) {
         val WA_WHITELIST_ONLY = booleanPreferencesKey("wa_whitelist_only_mode")
         val WA_OWNER_ONLY_COMMANDS = booleanPreferencesKey("wa_owner_only_commands")
         val WA_BOT_PERSONA = stringPreferencesKey("wa_bot_persona")
+        val WA_AI_BRAIN_ENABLED = booleanPreferencesKey("wa_ai_brain_enabled")
+        val WA_TONE = stringPreferencesKey("wa_tone")
+        val WA_DAILY_REPLY_LIMIT = intPreferencesKey("wa_daily_reply_limit")
+        val WA_DM_COOLDOWN_MS = androidx.datastore.preferences.core.longPreferencesKey("wa_dm_cooldown_ms")
+        val WA_GROUP_COOLDOWN_MS = androidx.datastore.preferences.core.longPreferencesKey("wa_group_cooldown_ms")
+        val WA_STORY_COOLDOWN_MS = androidx.datastore.preferences.core.longPreferencesKey("wa_story_cooldown_ms")
+        val WA_TAKEOVER_PAUSE_MS = androidx.datastore.preferences.core.longPreferencesKey("wa_takeover_pause_ms")
+        val WA_GROUP_AI_ENABLED = booleanPreferencesKey("wa_group_ai_enabled")
+        val WA_GROUP_AI_MODE = stringPreferencesKey("wa_group_ai_mode")
+        val WA_STORY_WHITELIST_MODE = stringPreferencesKey("wa_story_whitelist_mode")
+        val WA_STORY_WHITELIST_CONTACTS = stringPreferencesKey("wa_story_whitelist_contacts")
+        val WA_STORY_CUSTOM_PROMPT = stringPreferencesKey("wa_story_custom_prompt")
+        val WA_FIRST_GREETING_TEMPLATE = stringPreferencesKey("wa_first_greeting_template")
+        val WA_OWNER_BOUNDARIES = stringPreferencesKey("wa_owner_boundaries")
+        val WA_OWNER_NOTES_JSON = stringPreferencesKey("wa_owner_notes_json")
         val VOICE_OWNER_EMBEDDING = stringPreferencesKey("voice_owner_embedding")
         val VOICE_SAMPLE_COUNT = intPreferencesKey("voice_sample_count")
         val VOICE_MATCH_THRESHOLD = floatPreferencesKey("voice_match_threshold")
@@ -136,6 +166,23 @@ class SettingsDataStore(private val context: Context) {
             waOwnerOnlyCommands = prefs[Keys.WA_OWNER_ONLY_COMMANDS] ?: true,
             waBotPersona = prefs[Keys.WA_BOT_PERSONA]?.takeIf { it.isNotBlank() }
                 ?: "You are a warm, smart, natural-sounding personal WhatsApp assistant replying on behalf of your owner. Speak like a real human friend or helpful assistant—never robotic, never say 'As an AI', and never write stiff bulleted essays for casual messages. Match the sender's language (natural Bangla, Banglish, or English) and stay concise and context-aware.",
+            waAiBrainEnabled = prefs[Keys.WA_AI_BRAIN_ENABLED] ?: true,
+            waTone = prefs[Keys.WA_TONE]?.takeIf { it.isNotBlank() } ?: "witty_flirty",
+            waDailyReplyLimit = prefs[Keys.WA_DAILY_REPLY_LIMIT] ?: 120,
+            waDmCooldownMs = prefs[Keys.WA_DM_COOLDOWN_MS] ?: 3500L,
+            waGroupCooldownMs = prefs[Keys.WA_GROUP_COOLDOWN_MS] ?: 6000L,
+            waStoryCooldownMs = prefs[Keys.WA_STORY_COOLDOWN_MS] ?: 900_000L,
+            waTakeoverPauseMs = prefs[Keys.WA_TAKEOVER_PAUSE_MS] ?: 1_800_000L,
+            waGroupAiEnabled = prefs[Keys.WA_GROUP_AI_ENABLED] ?: true,
+            waGroupAiMode = prefs[Keys.WA_GROUP_AI_MODE]?.takeIf { it.isNotBlank() } ?: "smart_blend",
+            waStoryWhitelistMode = prefs[Keys.WA_STORY_WHITELIST_MODE]?.takeIf { it.isNotBlank() } ?: "selected_only",
+            waStoryWhitelistContacts = prefs[Keys.WA_STORY_WHITELIST_CONTACTS] ?: "",
+            waStoryCustomPrompt = prefs[Keys.WA_STORY_CUSTOM_PROMPT] ?: "",
+            waFirstGreetingTemplate = prefs[Keys.WA_FIRST_GREETING_TEMPLATE]?.takeIf { it.isNotBlank() }
+                ?: "হ্যালো! কেমন আছেন? কীভাবে সাহায্য করতে পারি?",
+            waOwnerBoundaries = prefs[Keys.WA_OWNER_BOUNDARIES]?.takeIf { it.isNotBlank() }
+                ?: "বাসা বা রুম ভাড়া দেওয়া, টাকা ধার দেওয়া, বা অজানা কোনো ইনভেস্টমেন্ট অফার বিনয়ের সাথে সরাসরি না করে দিন।",
+            waOwnerNotesJson = prefs[Keys.WA_OWNER_NOTES_JSON]?.takeIf { it.isNotBlank() } ?: "[]",
             voiceOwnerEmbeddingJson = prefs[Keys.VOICE_OWNER_EMBEDDING] ?: "",
             voiceSampleCount = prefs[Keys.VOICE_SAMPLE_COUNT] ?: 0,
             voiceMatchThreshold = prefs[Keys.VOICE_MATCH_THRESHOLD] ?: 0.78f,
@@ -205,7 +252,22 @@ class SettingsDataStore(private val context: Context) {
         ownerName: String? = null,
         whitelistOnlyMode: Boolean? = null,
         ownerOnlyCommands: Boolean? = null,
-        persona: String? = null
+        persona: String? = null,
+        aiBrainEnabled: Boolean? = null,
+        tone: String? = null,
+        dailyReplyLimit: Int? = null,
+        dmCooldownMs: Long? = null,
+        groupCooldownMs: Long? = null,
+        storyCooldownMs: Long? = null,
+        takeoverPauseMs: Long? = null,
+        groupAiEnabled: Boolean? = null,
+        groupAiMode: String? = null,
+        storyWhitelistMode: String? = null,
+        storyWhitelistContacts: String? = null,
+        storyCustomPrompt: String? = null,
+        firstGreetingTemplate: String? = null,
+        ownerBoundaries: String? = null,
+        ownerNotesJson: String? = null
     ) {
         context.dataStore.edit { prefs ->
             enabled?.let { prefs[Keys.WA_BOT_ENABLED] = it }
@@ -219,6 +281,21 @@ class SettingsDataStore(private val context: Context) {
             whitelistOnlyMode?.let { prefs[Keys.WA_WHITELIST_ONLY] = it }
             ownerOnlyCommands?.let { prefs[Keys.WA_OWNER_ONLY_COMMANDS] = it }
             persona?.let { prefs[Keys.WA_BOT_PERSONA] = it.trim() }
+            aiBrainEnabled?.let { prefs[Keys.WA_AI_BRAIN_ENABLED] = it }
+            tone?.let { prefs[Keys.WA_TONE] = it.trim() }
+            dailyReplyLimit?.let { prefs[Keys.WA_DAILY_REPLY_LIMIT] = it.coerceIn(1, 500) }
+            dmCooldownMs?.let { prefs[Keys.WA_DM_COOLDOWN_MS] = it.coerceIn(1500L, 60_000L) }
+            groupCooldownMs?.let { prefs[Keys.WA_GROUP_COOLDOWN_MS] = it.coerceIn(2000L, 60_000L) }
+            storyCooldownMs?.let { prefs[Keys.WA_STORY_COOLDOWN_MS] = it.coerceIn(60_000L, 3_600_000L) }
+            takeoverPauseMs?.let { prefs[Keys.WA_TAKEOVER_PAUSE_MS] = it.coerceIn(60_000L, 7_200_000L) }
+            groupAiEnabled?.let { prefs[Keys.WA_GROUP_AI_ENABLED] = it }
+            groupAiMode?.let { prefs[Keys.WA_GROUP_AI_MODE] = it.trim() }
+            storyWhitelistMode?.let { prefs[Keys.WA_STORY_WHITELIST_MODE] = it.trim() }
+            storyWhitelistContacts?.let { prefs[Keys.WA_STORY_WHITELIST_CONTACTS] = it.trim() }
+            storyCustomPrompt?.let { prefs[Keys.WA_STORY_CUSTOM_PROMPT] = it.trim() }
+            firstGreetingTemplate?.let { prefs[Keys.WA_FIRST_GREETING_TEMPLATE] = it.trim() }
+            ownerBoundaries?.let { prefs[Keys.WA_OWNER_BOUNDARIES] = it.trim() }
+            ownerNotesJson?.let { prefs[Keys.WA_OWNER_NOTES_JSON] = it }
         }
     }
 

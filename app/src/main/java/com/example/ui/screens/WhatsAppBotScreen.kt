@@ -87,9 +87,16 @@ import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.CoralAlert
 import com.example.ui.theme.EmeraldPulse
 import com.example.ui.theme.NeuralCyan
+import com.example.whatsapp.WaAntiBanCalculator
 import com.example.whatsapp.WaCommandParser
+import com.example.whatsapp.WaContactPolicy
+import com.example.whatsapp.WaGroupAiMode
+import com.example.whatsapp.WaGroupTargetConfig
 import com.example.whatsapp.WaLinkStatus
+import com.example.whatsapp.WaOwnerNote
 import com.example.whatsapp.WaRuntimeState
+import com.example.whatsapp.WaTone
+import com.example.whatsapp.WhatsAppSelfChatCopilotParser
 import com.example.whatsapp.WhatsAppWebBridge
 import kotlinx.coroutines.flow.Flow
 import java.text.SimpleDateFormat
@@ -114,12 +121,27 @@ fun WhatsAppBotScreen(
     onRefreshStatus: () -> Unit,
     onToggleMaster: (Boolean) -> Unit,
     onSaveGlobalRules: (Boolean, Boolean, Boolean, Boolean, Boolean, String, String?, String?, Boolean?, Boolean?) -> Unit,
+    onSaveAdvancedConfig: (
+        Boolean?,
+        String?,
+        Int?,
+        Boolean?,
+        String?,
+        String?,
+        String?,
+        String?,
+        String?,
+        String?
+    ) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
+    onClearTakeovers: () -> Unit = {},
+    onMarkNotesRead: () -> Unit = {},
+    onClearOwnerNotes: () -> Unit = {},
     onRequestPhoneLinkCode: (String) -> Unit,
     onSyncChats: () -> Unit,
     onReloadWeb: (Boolean) -> Unit,
     onOpenNotificationSettings: () -> Unit,
     onSendMessage: (String, Boolean, String, Boolean) -> Unit,
-    onUpdateChatRules: (String, Boolean, Boolean?, Boolean?, Boolean?, Boolean?, Boolean?, String?) -> Unit,
+    onUpdateChatRules: (String, Boolean, Boolean?, Boolean?, Boolean?, Boolean?, Boolean?, String?, String?, String?, String?, Boolean) -> Unit,
     onDeleteChat: (String) -> Unit,
     onScheduleCampaign: (String, Boolean, String, Boolean, Int, Int, Int, Int, Int, Int, String) -> Unit = { _, _, _, _, _, _, _, _, _, _, _ -> },
     onRunScheduleNow: (Long) -> Unit = {},
@@ -169,10 +191,24 @@ fun WhatsAppBotScreen(
     var chatSearch by rememberSaveable { mutableStateOf("") }
 
     var personaDraft by rememberSaveable(settings.waBotPersona) { mutableStateOf(settings.waBotPersona) }
+    var dailyLimitDraft by rememberSaveable(settings.waDailyReplyLimit) { mutableStateOf(settings.waDailyReplyLimit.toString()) }
+    var storyContactsDraft by rememberSaveable(settings.waStoryWhitelistContacts) { mutableStateOf(settings.waStoryWhitelistContacts) }
+    var storyPromptDraft by rememberSaveable(settings.waStoryCustomPrompt) { mutableStateOf(settings.waStoryCustomPrompt) }
+    var firstGreetingDraft by rememberSaveable(settings.waFirstGreetingTemplate) { mutableStateOf(settings.waFirstGreetingTemplate) }
+    var ownerBoundariesDraft by rememberSaveable(settings.waOwnerBoundaries) { mutableStateOf(settings.waOwnerBoundaries) }
+
     var showGlobalSettingsCard by rememberSaveable { mutableStateOf(false) }
+    var showOwnerNotesCard by rememberSaveable { mutableStateOf(false) }
     var showAddChatDialog by remember { mutableStateOf(false) }
     var historyDialogChat by remember { mutableStateOf<WhatsAppChatEntity?>(null) }
     var topicDialogChat by remember { mutableStateOf<WhatsAppChatEntity?>(null) }
+    var groupMissionDialogChat by remember { mutableStateOf<WhatsAppChatEntity?>(null) }
+
+    val ownerNotes = remember(settings.waOwnerNotesJson) { WaOwnerNote.parseList(settings.waOwnerNotesJson) }
+    val activeTakeoverCount = remember(chats) {
+        val now = System.currentTimeMillis()
+        chats.count { WaAntiBanCalculator.isTakeoverPaused(it.takeoverPausedUntil, now) }
+    }
 
     val filteredChats = remember(chats, chatFilter, chatSearch) {
         val q = chatSearch.trim().lowercase()
@@ -281,6 +317,20 @@ fun WhatsAppBotScreen(
                             else -> AmberWarning
                         }
                     )
+                    if (waState.dhakaClockLabel.isNotBlank()) {
+                        StatusBadge(
+                            label = "BD: ${waState.dhakaClockLabel} (${waState.dhakaPhaseLabel})",
+                            color = NeuralCyan
+                        )
+                    }
+                    StatusBadge(
+                        label = "Tone: ${WaTone.fromKey(settings.waTone).banglaLabel}",
+                        color = if (settings.waAiBrainEnabled) EmeraldPulse else AmberWarning
+                    )
+                    StatusBadge(
+                        label = if (settings.waGroupAiEnabled) "Group AI: ${WaGroupAiMode.fromKey(settings.waGroupAiMode).banglaLabel}" else "Group AI: OFF",
+                        color = if (settings.waGroupAiEnabled) NeuralCyan else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
 
                 val hasNoReplyTargets = settings.waBotEnabled &&
@@ -331,9 +381,9 @@ fun WhatsAppBotScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    MetricPill("Replies", "${waState.repliesSentCount}")
-                    MetricPill("Blocked", "${waState.blockedUnauthorizedCount}")
-                    MetricPill("Scheduled", "${waState.scheduledSentCount}")
+                    MetricPill("Daily", "${waState.dailyRepliesSent}/${settings.waDailyReplyLimit}")
+                    MetricPill("Takeovers", "$activeTakeoverCount")
+                    MetricPill("Notes", "${ownerNotes.count { !it.read }}")
                     MetricPill("Speed", if (waState.lastLatencyMs > 0) "${waState.lastLatencyMs}ms" else "<1s")
                 }
             }
@@ -848,15 +898,111 @@ fun WhatsAppBotScreen(
             }
         }
 
-        // 4. Owner Security Shield, Global Defaults & AI Bot Persona
+        // 4. Owner Notes & Manual Takeover Control
+        item {
+            val unreadNotes = ownerNotes.count { !it.read }
+            GlassOsCard(
+                borderColor = if (unreadNotes > 0 || activeTakeoverCount > 0) AmberWarning.copy(alpha = 0.55f)
+                else MaterialTheme.colorScheme.outlineVariant
+            ) {
+                SectionHeader(
+                    title = "Owner Notes ($unreadNotes Unread) & Takeovers ($activeTakeoverCount)",
+                    subtitle = "জরুরি কাজের নোট ও ৩০ মিনিটের ম্যানুয়াল টেকওভার পজ নিয়ন্ত্রণ",
+                    icon = Icons.Filled.Shield,
+                    trailing = {
+                        TextButton(
+                            onClick = { showOwnerNotesCard = !showOwnerNotesCard },
+                            modifier = Modifier.testTag("wa_toggle_notes_card_button")
+                        ) {
+                            Text(if (showOwnerNotesCard) "Hide" else "View")
+                        }
+                    }
+                )
+                Spacer(Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = onClearTakeovers,
+                        enabled = activeTakeoverCount > 0,
+                        modifier = Modifier.testTag("wa_clear_takeovers_button")
+                    ) {
+                        Text("Clear Takeovers ($activeTakeoverCount)")
+                    }
+                    OutlinedButton(
+                        onClick = onMarkNotesRead,
+                        enabled = unreadNotes > 0,
+                        modifier = Modifier.testTag("wa_mark_notes_read_button")
+                    ) {
+                        Text("Mark Read")
+                    }
+                    OutlinedButton(
+                        onClick = onClearOwnerNotes,
+                        enabled = ownerNotes.isNotEmpty(),
+                        modifier = Modifier.testTag("wa_clear_notes_button")
+                    ) {
+                        Text("Clear Notes")
+                    }
+                }
+                AnimatedVisibility(visible = showOwnerNotesCard) {
+                    Column(
+                        modifier = Modifier.padding(top = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (ownerNotes.isEmpty()) {
+                            Text(
+                                text = "এখনো কোনো জরুরি Owner Note রেকর্ড হয়নি। কেউ কল/মিটিং বা জরুরি কিছু বললে AI এখানে নোট সংরক্ষণ করবে।",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            ownerNotes.take(10).forEach { note ->
+                                GlassOsCard(
+                                    borderColor = if (note.urgency == "important") CoralAlert.copy(alpha = 0.55f)
+                                    else MaterialTheme.colorScheme.outlineVariant
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = note.chatName,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        StatusBadge(
+                                            label = if (note.urgency == "important") "Important" else if (note.read) "Read" else "New",
+                                            color = if (note.urgency == "important") CoralAlert else NeuralCyan
+                                        )
+                                    }
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = note.summary,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4b. Owner Security Shield, Anti-Ban, AI Brain, Tone & Group/Story Controls
         item {
             GlassOsCard(borderColor = if (settings.waOwnerOnlyCommands) NeuralCyan.copy(alpha = 0.45f) else AmberWarning.copy(alpha = 0.5f)) {
                 SectionHeader(
-                    title = "Owner Lock, Whitelist & AI Persona",
-                    subtitle = "অপরিচিত নাম্বার ব্লক, শুধু Owner-এর .ai/.cmd অনুমোদন ও মানবিক রিপ্লাই স্টাইল",
+                    title = "Owner Lock, AI Brain, Anti-Ban & Group AI",
+                    subtitle = "টোন, ডেইলি লিমিট, স্টোরি ফিল্টার, গ্রুপ AI মোড এবং Owner Lock কনফিগার করুন",
                     icon = Icons.Filled.Lock,
                     trailing = {
-                        TextButton(onClick = { showGlobalSettingsCard = !showGlobalSettingsCard }) {
+                        TextButton(
+                            onClick = { showGlobalSettingsCard = !showGlobalSettingsCard },
+                            modifier = Modifier.testTag("wa_toggle_global_config_button")
+                        ) {
                             Text(if (showGlobalSettingsCard) "Hide" else "Configure")
                         }
                     }
@@ -874,6 +1020,10 @@ fun WhatsAppBotScreen(
                     StatusBadge(
                         label = if (settings.waOwnerOnlyCommands) "Owner Cmd Lock: ON" else "Shared Cmds",
                         color = if (settings.waOwnerOnlyCommands) EmeraldPulse else AmberWarning
+                    )
+                    StatusBadge(
+                        label = if (settings.waStoryWhitelistMode == "all") "Story: Everyone" else "Story: Selected",
+                        color = NeuralCyan
                     )
                     val activeOwner = settings.waOwnerPhone.ifBlank {
                         waState.detectedOwnerPhone.takeIf { it.isNotBlank() }?.let { "+$it" }.orEmpty()
@@ -942,6 +1092,115 @@ fun WhatsAppBotScreen(
                         )
                         HorizontalDivider()
                         SettingSwitchRow(
+                            title = "Cloud AI Brain (বন্ধ থাকলে স্মার্ট অফলাইন ইমোশনাল ফলব্যাক চলবে)",
+                            checked = settings.waAiBrainEnabled,
+                            onCheckedChange = { enabled ->
+                                onSaveAdvancedConfig(enabled, null, null, null, null, null, null, null, null, null)
+                            }
+                        )
+                        Text(
+                            text = "Personality Tone",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            WaTone.entries.forEach { t ->
+                                FilterChip(
+                                    selected = settings.waTone == t.key,
+                                    onClick = {
+                                        onSaveAdvancedConfig(null, t.key, null, null, null, null, null, null, null, null)
+                                    },
+                                    label = { Text(t.banglaLabel) }
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = dailyLimitDraft,
+                                onValueChange = { v -> dailyLimitDraft = v.filter { it.isDigit() }.take(3) },
+                                label = { Text("Daily Limit") },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .width(120.dp)
+                                    .testTag("wa_daily_limit_input")
+                            )
+                            listOf(60, 120, 200).forEach { preset ->
+                                FilterChip(
+                                    selected = settings.waDailyReplyLimit == preset,
+                                    onClick = {
+                                        dailyLimitDraft = preset.toString()
+                                        onSaveAdvancedConfig(null, null, preset, null, null, null, null, null, null, null)
+                                    },
+                                    label = { Text("$preset/d") }
+                                )
+                            }
+                        }
+
+                        HorizontalDivider()
+                        SettingSwitchRow(
+                            title = "Group AI Clone (1st-person 'আমি' + রিয়্যাকশন)",
+                            checked = settings.waGroupAiEnabled,
+                            onCheckedChange = { enabled ->
+                                onSaveAdvancedConfig(null, null, null, enabled, null, null, null, null, null, null)
+                            }
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            WaGroupAiMode.entries.forEach { gm ->
+                                FilterChip(
+                                    selected = settings.waGroupAiMode == gm.key,
+                                    onClick = {
+                                        onSaveAdvancedConfig(null, null, null, true, gm.key, null, null, null, null, null)
+                                    },
+                                    label = { Text(gm.banglaLabel) }
+                                )
+                            }
+                        }
+
+                        HorizontalDivider()
+                        Text(
+                            text = "WhatsApp Story Auto-React (15m Cooldown • Zero Tokens)",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("selected_only" to "Selected Contacts Only", "all" to "All Contacts").forEach { (mKey, mLabel) ->
+                                FilterChip(
+                                    selected = settings.waStoryWhitelistMode == mKey,
+                                    onClick = {
+                                        onSaveAdvancedConfig(null, null, null, null, null, mKey, null, null, null, null)
+                                    },
+                                    label = { Text(mLabel) }
+                                )
+                            }
+                        }
+                        OutlinedTextField(
+                            value = storyContactsDraft,
+                            onValueChange = { storyContactsDraft = it },
+                            label = { Text("Story Allowed Contacts (comma-separated names/phones)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = storyPromptDraft,
+                            onValueChange = { storyPromptDraft = it },
+                            label = { Text("Custom Story Prompt (Optional)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        HorizontalDivider()
+                        SettingSwitchRow(
                             title = "Auto-Reply Private Chats (DMs) by Default",
                             checked = settings.waDefaultAutoReplyDm,
                             onCheckedChange = {
@@ -978,7 +1237,7 @@ fun WhatsAppBotScreen(
                             }
                         )
                         SettingSwitchRow(
-                            title = "Global Group Anti-Link (Auto-Delete URLs)",
+                            title = "Global Group Anti-Link (Auto-Delete URLs + @mention)",
                             checked = settings.waGlobalAntiLink,
                             onCheckedChange = {
                                 onSaveGlobalRules(
@@ -1032,6 +1291,21 @@ fun WhatsAppBotScreen(
                             }
                         )
                         OutlinedTextField(
+                            value = firstGreetingDraft,
+                            onValueChange = { firstGreetingDraft = it },
+                            label = { Text("First Greeting Template (New Contacts)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = ownerBoundariesDraft,
+                            onValueChange = { ownerBoundariesDraft = it },
+                            label = { Text("Owner Boundaries (Topics to Politely Decline)") },
+                            minLines = 2,
+                            maxLines = 3,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
                             value = personaDraft,
                             onValueChange = { personaDraft = it },
                             label = { Text("WhatsApp AI Brain Instructions / Persona") },
@@ -1053,12 +1327,24 @@ fun WhatsAppBotScreen(
                                     settings.waWhitelistOnlyMode,
                                     settings.waOwnerOnlyCommands
                                 )
+                                onSaveAdvancedConfig(
+                                    null,
+                                    null,
+                                    dailyLimitDraft.toIntOrNull()?.coerceIn(1, 500),
+                                    null,
+                                    null,
+                                    null,
+                                    storyContactsDraft,
+                                    storyPromptDraft,
+                                    firstGreetingDraft,
+                                    ownerBoundariesDraft
+                                )
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("wa_save_global_rules_button")
                         ) {
-                            Text("Save Owner Lock & Bot Persona")
+                            Text("Save All Rules, Brain & Anti-Ban Settings")
                         }
                     }
                 }
@@ -1120,33 +1406,44 @@ fun WhatsAppBotScreen(
                 WhatsAppChatRuleCard(
                     chat = chat,
                     onToggleAutoReply = {
-                        onUpdateChatRules(chat.displayName, chat.isGroup, it, null, null, null, null, null)
+                        onUpdateChatRules(chat.displayName, chat.isGroup, it, null, null, null, null, null, null, null, null, false)
                     },
                     onToggleAntiLink = {
-                        onUpdateChatRules(chat.displayName, chat.isGroup, null, it, null, null, null, null)
+                        onUpdateChatRules(chat.displayName, chat.isGroup, null, it, null, null, null, null, null, null, null, false)
                     },
                     onToggleAntiSticker = {
-                        onUpdateChatRules(chat.displayName, chat.isGroup, null, null, it, null, null, null)
+                        onUpdateChatRules(chat.displayName, chat.isGroup, null, null, it, null, null, null, null, null, null, false)
                     },
                     onToggleAntiForward = {
-                        onUpdateChatRules(chat.displayName, chat.isGroup, null, null, null, it, null, null)
+                        onUpdateChatRules(chat.displayName, chat.isGroup, null, null, null, it, null, null, null, null, null, false)
                     },
                     onToggleCommands = {
-                        onUpdateChatRules(chat.displayName, chat.isGroup, null, null, null, null, it, null)
+                        onUpdateChatRules(chat.displayName, chat.isGroup, null, null, null, null, it, null, null, null, null, false)
+                    },
+                    onSelectPolicy = { policyKey ->
+                        val autoEn = policyKey != WaContactPolicy.MUTE_AI.key
+                        onUpdateChatRules(chat.displayName, chat.isGroup, autoEn, null, null, null, null, null, policyKey, null, null, false)
+                    },
+                    onSelectGroupMode = { modeKey ->
+                        onUpdateChatRules(chat.displayName, chat.isGroup, true, null, null, null, null, null, null, modeKey, null, false)
+                    },
+                    onClearTakeover = {
+                        onUpdateChatRules(chat.displayName, chat.isGroup, null, null, null, null, null, null, null, null, null, true)
                     },
                     onOpenTopic = { topicDialogChat = chat },
+                    onOpenGroupMission = { groupMissionDialogChat = chat },
                     onOpenHistory = { historyDialogChat = chat },
                     onDelete = { onDeleteChat(chat.chatKey) }
                 )
             }
         }
 
-        // 6. In-Chat WhatsApp Commands Reference & Live Bot Feed
+        // 6. In-Chat WhatsApp Commands & Own-Number Self-Chat Copilot Reference
         item {
             GlassOsCard {
                 SectionHeader(
-                    title = "In-Chat Bot Commands (হোয়াটসঅ্যাপের ভেতর থেকে)",
-                    subtitle = "যেকোনো গ্রুপ বা চ্যাটে নিচের কমান্ড লিখে সরাসরি বট কন্ট্রোল করুন",
+                    title = "Dot Commands & Self-Chat Copilot",
+                    subtitle = "যেকোনো গ্রুপ/চ্যাটে ডট কমান্ড অথবা নিজের নাম্বারে (Message Yourself) 0 Tokens রিমোট কন্ট্রোল",
                     icon = Icons.Filled.Terminal
                 )
                 Spacer(Modifier.height(8.dp))
@@ -1155,14 +1452,33 @@ fun WhatsAppBotScreen(
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace
                 )
+                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                Text(
+                    text = WhatsAppSelfChatCopilotParser.buildHelpGuide(),
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace
+                )
                 Spacer(Modifier.height(8.dp))
-                OutlinedButton(
-                    onClick = { clipboard.setText(AnnotatedString(WaCommandParser.helpText())) },
-                    modifier = Modifier.fillMaxWidth()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Copy Command Menu")
+                    OutlinedButton(
+                        onClick = { clipboard.setText(AnnotatedString(WaCommandParser.helpText())) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Copy Dot Cmds")
+                    }
+                    OutlinedButton(
+                        onClick = { clipboard.setText(AnnotatedString(WhatsAppSelfChatCopilotParser.buildHelpGuide())) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Copy Self-Chat")
+                    }
                 }
             }
         }
@@ -1214,7 +1530,7 @@ fun WhatsAppBotScreen(
         AddWhatsAppChatDialog(
             onDismiss = { showAddChatDialog = false },
             onAdd = { name, isGroup, autoReply, antiLink, antiSticker ->
-                onUpdateChatRules(name, isGroup, autoReply, antiLink, antiSticker, false, true, "")
+                onUpdateChatRules(name, isGroup, autoReply, antiLink, antiSticker, false, true, "", null, null, null, false)
                 showAddChatDialog = false
             }
         )
@@ -1236,7 +1552,7 @@ fun WhatsAppBotScreen(
             },
             confirmButton = {
                 Button(onClick = {
-                    onUpdateChatRules(chat.displayName, chat.isGroup, null, null, null, null, null, topicText)
+                    onUpdateChatRules(chat.displayName, chat.isGroup, null, null, null, null, null, topicText, null, null, null, false)
                     topicDialogChat = null
                 }) {
                     Text("Save")
@@ -1244,6 +1560,55 @@ fun WhatsAppBotScreen(
             },
             dismissButton = {
                 TextButton(onClick = { topicDialogChat = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    groupMissionDialogChat?.let { chat ->
+        val existing = remember(chat.chatKey, chat.groupTargetConfigJson) {
+            WaGroupTargetConfig.fromJson(chat.groupTargetConfigJson)
+        }
+        var targetMember by remember(chat.chatKey) { mutableStateOf(existing?.target.orEmpty()) }
+        var missionObjective by remember(chat.chatKey) { mutableStateOf(existing?.objective.orEmpty()) }
+        AlertDialog(
+            onDismissRequest = { groupMissionDialogChat = null },
+            title = { Text("Secret Group Mission: ${chat.displayName}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "গ্রুপের নির্দিষ্ট কারো সাথে স্পেশাল মিশন থাকলে তা সেট করুন (বাকি সবার সাথে স্বাভাবিক কথাবার্তা চলবে)।",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = targetMember,
+                        onValueChange = { targetMember = it },
+                        label = { Text("Target Member Name or Phone") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = missionObjective,
+                        onValueChange = { missionObjective = it },
+                        label = { Text("Mission Objective / Tone") },
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val json = if (targetMember.isBlank() && missionObjective.isBlank()) ""
+                    else WaGroupTargetConfig(targetMember.trim(), missionObjective.trim()).toJson()
+                    onUpdateChatRules(chat.displayName, true, null, null, null, null, null, null, null, null, json, false)
+                    groupMissionDialogChat = null
+                }) {
+                    Text("Save Mission")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { groupMissionDialogChat = null }) { Text("Cancel") }
             }
         )
     }
@@ -1319,14 +1684,21 @@ private fun WhatsAppChatRuleCard(
     onToggleAntiSticker: (Boolean) -> Unit,
     onToggleAntiForward: (Boolean) -> Unit,
     onToggleCommands: (Boolean) -> Unit,
+    onSelectPolicy: (String) -> Unit,
+    onSelectGroupMode: (String) -> Unit,
+    onClearTakeover: () -> Unit,
     onOpenTopic: () -> Unit,
+    onOpenGroupMission: () -> Unit,
     onOpenHistory: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val isTakeoverActive = WaAntiBanCalculator.isTakeoverPaused(chat.takeoverPausedUntil)
     GlassOsCard(
-        borderColor = if (chat.autoReplyEnabled || chat.antiLinkEnabled || chat.antiStickerEnabled)
-            EmeraldPulse.copy(alpha = 0.45f)
-        else MaterialTheme.colorScheme.outlineVariant
+        borderColor = when {
+            isTakeoverActive -> AmberWarning.copy(alpha = 0.6f)
+            chat.autoReplyEnabled || chat.antiLinkEnabled || chat.antiStickerEnabled -> EmeraldPulse.copy(alpha = 0.45f)
+            else -> MaterialTheme.colorScheme.outlineVariant
+        }
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1369,6 +1741,16 @@ private fun WhatsAppChatRuleCard(
             }
         }
 
+        if (isTakeoverActive) {
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(
+                onClick = onClearTakeover,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+            ) {
+                Text("⏸️ Owner Takeover Paused (Tap to Resume AI)")
+            }
+        }
+
         Spacer(Modifier.height(8.dp))
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1401,6 +1783,40 @@ private fun WhatsAppChatRuleCard(
             )
             OutlinedButton(onClick = onOpenTopic, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)) {
                 Text(if (chat.customTopicPrompt.isBlank()) "+ Topic Rule" else "Edit Topic")
+            }
+            if (chat.isGroup) {
+                OutlinedButton(onClick = onOpenGroupMission, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)) {
+                    Text(if (chat.groupTargetConfigJson.isBlank()) "+ Target Mission" else "Edit Mission")
+                }
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+        if (chat.isGroup) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                WaGroupAiMode.entries.forEach { gm ->
+                    FilterChip(
+                        selected = chat.groupAiMode == gm.key,
+                        onClick = { onSelectGroupMode(gm.key) },
+                        label = { Text(gm.banglaLabel) }
+                    )
+                }
+            }
+        } else {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                WaContactPolicy.entries.forEach { pol ->
+                    FilterChip(
+                        selected = chat.contactPolicy == pol.key,
+                        onClick = { onSelectPolicy(pol.key) },
+                        label = { Text(pol.banglaLabel) }
+                    )
+                }
             }
         }
     }

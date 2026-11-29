@@ -1053,6 +1053,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateWhatsAppAdvancedConfig(
+        aiBrainEnabled: Boolean? = null,
+        tone: String? = null,
+        dailyReplyLimit: Int? = null,
+        groupAiEnabled: Boolean? = null,
+        groupAiMode: String? = null,
+        storyWhitelistMode: String? = null,
+        storyWhitelistContacts: String? = null,
+        storyCustomPrompt: String? = null,
+        firstGreetingTemplate: String? = null,
+        ownerBoundaries: String? = null
+    ) {
+        viewModelScope.launch {
+            container.settingsStore.updateWhatsAppBotConfig(
+                aiBrainEnabled = aiBrainEnabled,
+                tone = tone,
+                dailyReplyLimit = dailyReplyLimit,
+                groupAiEnabled = groupAiEnabled,
+                groupAiMode = groupAiMode,
+                storyWhitelistMode = storyWhitelistMode,
+                storyWhitelistContacts = storyWhitelistContacts,
+                storyCustomPrompt = storyCustomPrompt,
+                firstGreetingTemplate = firstGreetingTemplate,
+                ownerBoundaries = ownerBoundaries
+            )
+            showBanner("WhatsApp AI Brain, টোন, গ্রুপ AI ও স্টোরি কনফিগারেশন আপডেট হয়েছে।")
+        }
+    }
+
+    fun clearWhatsAppTakeovers() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val count = container.whatsAppBotEngine.clearAllTakeovers()
+            showBanner("${count}টি চ্যাটের Manual Takeover Pause ক্লিয়ার হয়েছে।")
+        }
+    }
+
+    fun markWhatsAppNotesRead() {
+        viewModelScope.launch {
+            val notes = com.example.whatsapp.WaOwnerNote.parseList(settings.value.waOwnerNotesJson)
+                .map { it.copy(read = true) }
+            container.settingsStore.updateWhatsAppBotConfig(
+                ownerNotesJson = com.example.whatsapp.WaOwnerNote.serializeList(notes)
+            )
+        }
+    }
+
+    fun clearWhatsAppOwnerNotes() {
+        viewModelScope.launch {
+            container.settingsStore.updateWhatsAppBotConfig(ownerNotesJson = "[]")
+            showBanner("সব Owner Notes মুছে ফেলা হয়েছে।")
+        }
+    }
+
     fun requestWhatsAppPhoneLinkCode(phone: String) {
         viewModelScope.launch {
             container.whatsAppWebBridge.triggerPhoneLinkCode(phone).fold(
@@ -1113,7 +1166,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         antiSticker: Boolean? = null,
         antiForward: Boolean? = null,
         commandsEnabled: Boolean? = null,
-        customTopicPrompt: String? = null
+        customTopicPrompt: String? = null,
+        contactPolicy: String? = null,
+        groupAiMode: String? = null,
+        groupTargetConfigJson: String? = null,
+        clearTakeover: Boolean = false
     ) {
         viewModelScope.launch(Dispatchers.IO) {
             val updated = container.whatsAppBotEngine.configureChatRules(
@@ -1124,9 +1181,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 antiSticker = antiSticker,
                 antiForward = antiForward,
                 commandsEnabled = commandsEnabled,
-                customTopicPrompt = customTopicPrompt
+                customTopicPrompt = customTopicPrompt,
+                contactPolicy = contactPolicy,
+                groupAiMode = groupAiMode,
+                groupTargetConfigJson = groupTargetConfigJson,
+                clearTakeover = clearTakeover
             )
-            showBanner("${updated.displayName} আপডেট হয়েছে (AutoReply=${updated.autoReplyEnabled}, AntiLink=${updated.antiLinkEnabled}, AntiSticker=${updated.antiStickerEnabled})")
+            showBanner("${updated.displayName} আপডেট হয়েছে (AutoReply=${updated.autoReplyEnabled}, Policy=${updated.contactPolicy})")
         }
     }
 

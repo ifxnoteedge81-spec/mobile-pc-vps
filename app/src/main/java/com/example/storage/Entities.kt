@@ -133,7 +133,12 @@ data class WhatsAppChatEntity(
     val customTopicPrompt: String = "",
     val lastMessagePreview: String = "",
     val lastMessageAt: Long = System.currentTimeMillis(),
-    val unreadCount: Int = 0
+    val unreadCount: Int = 0,
+    val contactPolicy: String = "normal", // normal, long_engage, hold_wait, mute_ai
+    val lastSummary: String = "",
+    val takeoverPausedUntil: Long = 0L,
+    val groupAiMode: String = "smart_blend", // smart_blend, mention_only, active_chat
+    val groupTargetConfigJson: String = "" // JSON: {"target":"","objective":""}
 )
 
 @Entity(tableName = "whatsapp_messages")

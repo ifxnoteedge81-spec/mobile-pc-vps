@@ -1,5 +1,6 @@
 package com.example.whatsapp
 
+import android.app.ActivityManager
 import android.content.Context
 import com.example.ai.AiMessage
 import com.example.ai.AiModelRouter
@@ -11,6 +12,7 @@ import com.example.storage.WhatsAppChatEntity
 import com.example.storage.WhatsAppMessageEntity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -20,14 +22,13 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * WhatsApp AI Brain & Zero-Latency Management Bot Engine.
- * - Cross-channel sliding deduplication + per-chat Mutex -> ZERO double replies.
- * - Strict Owner-Only & Whitelist Access Control -> unauthorized contacts cannot run bot/AI commands or get unwanted replies.
- * - Human-like Bangla/Banglish/English replies via sanitized conversational prompts.
- * - Single-Coordinator Bot <-> AI sync + Scheduled Multi-Day Message Dispatch.
+ * Production WhatsApp AI Brain, Anti-Ban Engine, Group Clone, Story Responder & Self-Chat Copilot.
+ * Keeps existing WhatsAppWebBridge (QR / Phone Link Code) & NotificationListenerService connection intact.
  */
 class WhatsAppBotEngine(
     private val context: Context,
@@ -36,7 +37,8 @@ class WhatsAppBotEngine(
     private val settingsStore: SettingsDataStore,
     private val aiRouter: AiModelRouter,
     val webBridge: WhatsAppWebBridge,
-    private val miniAiBrain: com.example.ai.LocalMiniAiBrain? = null
+    private val miniAiBrain: com.example.ai.LocalMiniAiBrain? = null,
+    private val enableHumanTypingDelays: Boolean = true
 ) : WhatsAppWebBridge.BridgeListener {
 
     private val _state = MutableStateFlow(
@@ -46,22 +48,40 @@ class WhatsAppBotEngine(
     )
     val state: StateFlow<WaRuntimeState> = _state.asStateFlow()
 
-    // Sliding deduplication caches (replaces fixed 8s bucket to prevent boundary races between WA_WEB & NOTIFICATION)
+    // Anti-Loop & Echo Guards
+    private val botSentMessageIds: MutableSet<String> = Collections.synchronizedSet(LinkedHashSet())
+    private val recentSelfBotTextCache = ConcurrentHashMap<String, Long>() // 25s self-chat echo guard
+    private val processedSelfMsgIds = ConcurrentHashMap<String, Long>() // 10m self-chat ID guard
     private val recentInboundByChatAndBody = ConcurrentHashMap<String, Long>()
     private val recentInboundByBody = ConcurrentHashMap<String, Long>()
-    // Prevents bot from ever echoing its own outgoing replies / command outputs / scheduled messages
     private val recentBotOutgoingFingerprints = ConcurrentHashMap<String, Long>()
-    // Prevents hammering unread chats repeatedly in tight loops
     private val lastUnreadScanByChat = ConcurrentHashMap<String, Long>()
-    // Per-chat mutex guarantees strict single-threaded inbound handling per conversation
+    private val lastFilteredNoticeByChat = ConcurrentHashMap<String, Long>()
+
+    // Anti-Ban Cooldowns & Daily Counters (reset by Asia/Dhaka date)
+    private val lastDmReplyAtByChat = ConcurrentHashMap<String, Long>()
+    private val lastGroupReplyAtByChat = ConcurrentHashMap<String, Long>()
+    private val lastStoryReplyAtByPoster = ConcurrentHashMap<String, Long>()
+    @Volatile
+    private var activeDhakaDateKey: String = WaTimeContextHelper.nowDhaka().dateKey
+    private val dailyReplyCounter = AtomicInteger(0)
+    private val dailyBulkCounter = AtomicInteger(0)
+
+    // Pending draft in Self-Chat Copilot
+    @Volatile
+    private var pendingSelfChatDraft: String = ""
+
+    // Per-Chat Serial Queue & Dispatch Lock
     private val chatMutexes = ConcurrentHashMap<String, Mutex>()
     private val dispatchMutex = Mutex()
+    private val bulkQueueMutex = Mutex()
 
     @Volatile
     private var ownerComputerTaskBridge: (suspend (String) -> String)? = null
 
     init {
         webBridge.setListener(this)
+        refreshDhakaTelemetry()
     }
 
     fun attachComputerTaskBridge(bridge: suspend (String) -> String) {
@@ -71,6 +91,39 @@ class WhatsAppBotEngine(
     fun refreshNotificationStatus() {
         val granted = WhatsAppNotificationService.isPermissionEnabled(context)
         _state.update { it.copy(notificationAccessGranted = granted) }
+        refreshDhakaTelemetry()
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                refreshRuntimeCounters(settingsStore.settings.first())
+            }
+        }
+    }
+
+    private fun refreshDhakaTelemetry() {
+        val dhaka = WaTimeContextHelper.nowDhaka()
+        _state.update {
+            it.copy(
+                dhakaClockLabel = "${dhaka.weekdayShort} ${dhaka.timeLabel}",
+                dhakaPhaseLabel = dhaka.phase.label
+            )
+        }
+    }
+
+    private fun ensureDhakaDailyReset(nowMillis: Long = System.currentTimeMillis()): WaDhakaClockSnapshot {
+        val dhaka = WaTimeContextHelper.nowDhaka(nowMillis)
+        if (dhaka.dateKey != activeDhakaDateKey) {
+            activeDhakaDateKey = dhaka.dateKey
+            dailyReplyCounter.set(0)
+            dailyBulkCounter.set(0)
+        }
+        _state.update {
+            it.copy(
+                dhakaClockLabel = "${dhaka.weekdayShort} ${dhaka.timeLabel}",
+                dhakaPhaseLabel = dhaka.phase.label,
+                dailyRepliesSent = dailyReplyCounter.get()
+            )
+        }
+        return dhaka
     }
 
     override fun onOwnerPhoneDetected(phoneDigits: String) {
@@ -117,7 +170,8 @@ class WhatsAppBotEngine(
                             commandsEnabled = !settings.waOwnerOnlyCommands,
                             lastMessagePreview = synced.lastPreview,
                             lastMessageAt = System.currentTimeMillis(),
-                            unreadCount = synced.unreadCount
+                            unreadCount = synced.unreadCount,
+                            groupAiMode = settings.waGroupAiMode
                         )
                     } else {
                         existing.copy(
@@ -131,8 +185,6 @@ class WhatsAppBotEngine(
             }
         }
     }
-
-    private val lastFilteredNoticeByChat = ConcurrentHashMap<String, Long>()
 
     override fun onUnreadChatDetected(chatName: String, isGroup: Boolean) {
         scope.launch(Dispatchers.IO) {
@@ -160,8 +212,7 @@ class WhatsAppBotEngine(
                         (chat?.antiForwardEnabled ?: false) ||
                         (isGroup && (settings.waGlobalAntiLink || settings.waGlobalAntiSticker || settings.waGlobalAntiForward))
                 }
-                val wantsHandling = isOwnerChat || autoReplyAllowed || moderationActive
-                if (!wantsHandling) return@runCatching
+                if (!(isOwnerChat || autoReplyAllowed || moderationActive)) return@runCatching
 
                 val now = System.currentTimeMillis()
                 val prev = lastUnreadScanByChat[chatKey] ?: 0L
@@ -188,19 +239,32 @@ class WhatsAppBotEngine(
     }
 
     suspend fun processIncomingMessage(message: WaIncomingMessage) {
+        val jidLower = message.remoteJidHint.lowercase()
+        if (jidLower.endsWith("@newsletter")) return
+        if (jidLower.endsWith("@broadcast") && !message.isStory && !jidLower.contains("status@broadcast")) return
+
         val bodyClean = message.body.trim()
         if (bodyClean.isEmpty()) return
 
-        val chatKey = WaChatKeyHelper.normalize(message.chatName, message.isGroup)
+        if (message.domMessageId.isNotBlank() && botSentMessageIds.contains(message.domMessageId)) {
+            return
+        }
+
+        val chatKey = if (message.isStory) {
+            "story::${WaChatKeyHelper.normalize(message.posterJidOrName.ifBlank { message.senderName }, false)}"
+        } else {
+            WaChatKeyHelper.normalize(message.chatName, message.isGroup)
+        }
         val mutex = chatMutexes.computeIfAbsent(chatKey) { Mutex() }
 
         mutex.withLock {
             val startedAt = System.currentTimeMillis()
+            val dhaka = ensureDhakaDailyReset(startedAt)
             val normChat = WaAccessGuard.normalizeChatNameForDedup(message.chatName)
             val normBody = WaAccessGuard.normalizeTextForDedup(bodyClean)
             if (normBody.isEmpty()) return
 
-            // 1. Anti-self-loop check against bot's own recent outgoing replies (60s sliding window)
+            // 1. Anti-self-loop check against bot's own recent outgoing replies
             val outKeyExact = "$normChat::$normBody"
             val lastOutChatAt = recentBotOutgoingFingerprints[outKeyExact]
             val lastOutBodyAt = recentBotOutgoingFingerprints["body::$normBody"]
@@ -210,20 +274,11 @@ class WhatsAppBotEngine(
                 return
             }
 
-            // 2. Sliding cross-channel deduplication (WA_WEB DOM <-> Android NOTIFICATION)
-            val chatBodyKey = "$normChat::$normBody"
-            val lastSeenSameChat = recentInboundByChatAndBody[chatBodyKey]
-            if (lastSeenSameChat != null && startedAt - lastSeenSameChat < 25_000L) {
+            // 2. Story Handling (`status@broadcast`)
+            if (message.isStory || jidLower.contains("status@broadcast")) {
+                handleIncomingStory(message, startedAt)
                 return
             }
-            val lastSeenGlobalBody = recentInboundByBody[normBody]
-            if (lastSeenGlobalBody != null && startedAt - lastSeenGlobalBody < 6_000L) {
-                // Same exact text received across both channels within 6s (e.g. phone vs contact alias)
-                return
-            }
-            recentInboundByChatAndBody[chatBodyKey] = startedAt
-            recentInboundByBody[normBody] = startedAt
-            pruneOldFingerprints(startedAt)
 
             val settings = settingsStore.settings.first()
             val effectiveOwnerPhone = settings.waOwnerPhone.ifBlank { webBridge.detectedOwnerPhone.value }
@@ -232,25 +287,94 @@ class WhatsAppBotEngine(
                 configuredOwnerPhone = effectiveOwnerPhone,
                 configuredOwnerName = settings.waOwnerName
             )
+            val isSelfChat = !message.isGroup && (
+                (effectiveOwnerPhone.isNotBlank() && WaAccessGuard.phoneMatches(message.chatName, effectiveOwnerPhone)) ||
+                    message.chatName.equals("You", ignoreCase = true) ||
+                    message.chatName.contains("Message Yourself", ignoreCase = true) ||
+                    message.chatName.equals("Self", ignoreCase = true)
+                )
 
-            // Parse potential command BEFORE checking isFromMe so Owner commands typed on WA work!
+            // 3. Self-Chat Echo & Anti-Loop Guards (25s text cache + 10m ID cache)
+            if (isSelfChat && message.isFromMe) {
+                val cachedAt = recentSelfBotTextCache[normBody]
+                if (cachedAt != null && startedAt - cachedAt < 25_000L) return
+                if (message.domMessageId.isNotBlank()) {
+                    val prevIdAt = processedSelfMsgIds[message.domMessageId]
+                    if (prevIdAt != null && startedAt - prevIdAt < 10 * 60_000L) return
+                    processedSelfMsgIds[message.domMessageId] = startedAt
+                }
+            }
+
+            // 4. Sliding cross-channel deduplication (WA_WEB DOM <-> Android NOTIFICATION)
+            val chatBodyKey = "$normChat::$normBody"
+            val lastSeenSameChat = recentInboundByChatAndBody[chatBodyKey]
+            if (lastSeenSameChat != null && startedAt - lastSeenSameChat < 25_000L) return
+            val lastSeenGlobalBody = recentInboundByBody[normBody]
+            if (lastSeenGlobalBody != null && startedAt - lastSeenGlobalBody < 6_000L) return
+            recentInboundByChatAndBody[chatBodyKey] = startedAt
+            recentInboundByBody[normBody] = startedAt
+            pruneOldFingerprints(startedAt)
+
             val parsedCmd = WaCommandParser.parse(bodyClean)
-            if (message.isFromMe && parsedCmd == null) {
-                // Normal outgoing message sent manually by user — never auto-reply to self
+
+            // 5. Self-Chat Copilot (0 API Tokens remote control in Own Number / Message Yourself)
+            if (isSelfChat && message.isFromMe && parsedCmd == null) {
+                val isMediaSelf = message.mediaType != "NONE" && bodyClean.startsWith("[")
+                val copilotCmd = WhatsAppSelfChatCopilotParser.parse(bodyClean, isMediaMessage = isMediaSelf)
+                if (copilotCmd != null) {
+                    handleSelfChatCommand(copilotCmd, message.chatName, bodyClean, settings, dhaka, startedAt)
+                    return
+                }
+            }
+
+            // 6. Owner Manual Takeover Pause (`takeoverPauseMs = 30 * 60 * 1000`) on External DM or Group
+            if (message.isFromMe && !isSelfChat && parsedCmd == null) {
+                val chat = ensureChatRecord(message.chatName, message.isGroup, bodyClean, settings)
+                val pauseUntil = startedAt + settings.waTakeoverPauseMs
+                repository.insertWhatsAppMessage(
+                    WhatsAppMessageEntity(
+                        chatKey = chat.chatKey,
+                        chatName = chat.displayName,
+                        senderName = "Owner (Manual)",
+                        isFromMe = true,
+                        isGroup = message.isGroup,
+                        body = bodyClean,
+                        messageType = "TEXT",
+                        sourceChannel = message.sourceChannel,
+                        timestamp = startedAt
+                    )
+                )
+                repository.upsertWhatsAppChat(
+                    chat.copy(
+                        lastMessagePreview = "Owner: ${bodyClean.take(90)}",
+                        lastMessageAt = startedAt,
+                        takeoverPausedUntil = pauseUntil
+                    )
+                )
+                appendEvent(
+                    "TAKEOVER",
+                    chat.displayName,
+                    "Owner replied manually — AI paused 30 min until ${WaTimeContextHelper.nowDhaka(pauseUntil).timeLabel}",
+                    1L
+                )
+                refreshRuntimeCounters(settings)
                 return
             }
 
+            val existingBeforeInsert = findMatchingChatRecord(message.chatName, message.isGroup)
+            val prevTurnAt = existingBeforeInsert?.lastMessageAt ?: 0L
             val chat = ensureChatRecord(message.chatName, message.isGroup, bodyClean, settings)
 
             val msgType = when {
                 parsedCmd != null -> "COMMAND"
-                message.isSticker -> "STICKER"
+                message.isSticker || message.mediaType == "STICKER" -> "STICKER"
+                message.mediaType != "NONE" -> message.mediaType
                 message.hasLink -> "LINK"
                 else -> "TEXT"
             }
             repository.insertWhatsAppMessage(
                 WhatsAppMessageEntity(
-                    chatKey = chatKey,
+                    chatKey = chat.chatKey,
                     chatName = message.chatName,
                     senderName = if (isOwner && message.isFromMe) "Owner" else message.senderName,
                     isFromMe = message.isFromMe,
@@ -262,82 +386,60 @@ class WhatsAppBotEngine(
                 )
             )
 
-            if (message.recentContextLines.isNotEmpty() && !message.isFromMe) {
-                val existingCount = repository.getRecentWhatsAppMessages(chatKey, limit = 3).size
-                if (existingCount <= 1) {
-                    message.recentContextLines.dropLast(1).takeLast(6).forEach { line ->
-                        val isMe = line.startsWith("Me:", ignoreCase = true)
-                        val sender = if (isMe) "Me" else line.substringBefore(":").trim().ifBlank { message.senderName }
-                        val content = line.substringAfter(":", line).trim()
-                        if (content.isNotBlank() && content != bodyClean) {
-                            repository.insertWhatsAppMessage(
-                                WhatsAppMessageEntity(
-                                    chatKey = chatKey,
-                                    chatName = message.chatName,
-                                    senderName = sender,
-                                    isFromMe = isMe,
-                                    isGroup = message.isGroup,
-                                    body = content,
-                                    messageType = "TEXT",
-                                    sourceChannel = message.sourceChannel,
-                                    timestamp = startedAt - 1000L
-                                )
-                            )
-                        }
-                    }
-                }
-            }
+            seedContextLinesIfFresh(chat.chatKey, message, bodyClean, startedAt)
 
             if (!settings.waBotEnabled) return
 
-            // 3. STRICT OWNER-ONLY COMMAND & AI SERVER ACCESS GATE
+            // 7. Strict Owner-Only Dot Commands (`.ping`, `.ai`, `.gemini`, `.autoreply`, `.antilink`, `.groupai`, `.cmd`)
             if (parsedCmd != null) {
-                val allowedToRunCmd = if (settings.waOwnerOnlyCommands) {
-                    isOwner
-                } else {
-                    isOwner || chat.commandsEnabled
-                }
+                val allowedToRunCmd = if (settings.waOwnerOnlyCommands) isOwner else (isOwner || chat.commandsEnabled)
                 if (!allowedToRunCmd) {
                     _state.update { it.copy(blockedUnauthorizedCount = it.blockedUnauthorizedCount + 1) }
                     appendEvent(
-                        kind = "BLOCKED",
-                        chatName = message.chatName,
-                        summary = "Unauthorized '${message.senderName}' tried command '${bodyClean.take(40)}' — silently blocked.",
-                        latencyMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                        "BLOCKED",
+                        message.chatName,
+                        "Unauthorized '${message.senderName}' tried '${bodyClean.take(40)}' — blocked.",
+                        (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
                     )
                     return
                 }
-                handleInChatCommand(parsedCmd, chat, message, settings, startedAt)
+                handleInChatCommand(parsedCmd, chat, message, settings, dhaka, startedAt)
                 return
             }
 
-            // Never run moderation or auto-reply on Owner's own messages unless chatting in Self-Note
             if (message.isFromMe) return
 
-            // 4. ZERO-LATENCY MODERATION (Only on approved/configured chats when Whitelist-Only is active)
+            // 8. Group Anti-Link / Anti-Sticker / Anti-Forward Moderation (before AI)
             val allowGroupGlobals = !settings.waWhitelistOnlyMode && message.isGroup
             val antiLinkActive = chat.antiLinkEnabled || (allowGroupGlobals && settings.waGlobalAntiLink)
             val antiStickerActive = chat.antiStickerEnabled || (allowGroupGlobals && settings.waGlobalAntiSticker)
             val antiForwardActive = chat.antiForwardEnabled || (allowGroupGlobals && settings.waGlobalAntiForward)
 
             if (antiLinkActive && (message.hasLink || WaModerationDetector.containsLink(bodyClean))) {
-                executeModerationDelete(
-                    chat = chat,
-                    message = message,
-                    reason = "🚫 লিংক শেয়ার করা নিষেধ, তাই মেসেজটি সরানো হয়েছে।",
-                    startedAt = startedAt
-                )
-                return
+                if (message.isGroup && message.senderIsAdmin) {
+                    appendEvent("MODERATION", chat.displayName, "Group admin '${message.senderName}' link allowed.", 1L)
+                } else {
+                    val mentionTag = "@${message.senderName.ifBlank { "Member" }}"
+                    executeModerationDelete(
+                        chat = chat,
+                        message = message,
+                        reason = "🚫 $mentionTag গ্রুপে লিংক শেয়ার করা নিষেধ, তাই মেসেজটি ডিলিট করা হয়েছে।",
+                        startedAt = startedAt
+                    )
+                    return
+                }
             }
 
             if (antiStickerActive && (message.isSticker || WaModerationDetector.looksLikeStickerText(bodyClean))) {
-                executeModerationDelete(
-                    chat = chat,
-                    message = message,
-                    reason = "🚫 এই গ্রুপে স্টিকার বন্ধ আছে।",
-                    startedAt = startedAt
-                )
-                return
+                if (!message.isGroup || !message.senderIsAdmin) {
+                    executeModerationDelete(
+                        chat = chat,
+                        message = message,
+                        reason = "🚫 এই গ্রুপে স্টিকার বন্ধ আছে।",
+                        startedAt = startedAt
+                    )
+                    return
+                }
             }
 
             if (antiForwardActive && message.isForwarded) {
@@ -350,7 +452,18 @@ class WhatsAppBotEngine(
                 return
             }
 
-            // 5. AUTO-REPLY POLICY GATE (Whitelist-Only OR Global DM/Group Default)
+            // 9. Contact Policy & Takeover Pause Gates
+            val policy = WaContactPolicy.fromKey(chat.contactPolicy)
+            if (policy == WaContactPolicy.MUTE_AI) {
+                appendEvent("MUTED", chat.displayName, "Policy MUTE_AI active — saved to history only.", 1L)
+                return
+            }
+            if (WaAntiBanCalculator.isTakeoverPaused(chat.takeoverPausedUntil, startedAt)) {
+                appendEvent("PAUSED", chat.displayName, "Owner manual takeover active (30m) — AI paused.", 1L)
+                return
+            }
+
+            // 10. Auto-Reply Policy Gate
             val matchedPhoneAutoReply = if (!chat.isGroup && !chat.autoReplyEnabled) {
                 findMatchingChatRecord(message.chatName, isGroup = false)?.autoReplyEnabled ?: false
             } else false
@@ -376,13 +489,660 @@ class WhatsAppBotEngine(
                 return
             }
 
-            generateAndSendAiReply(
-                chat = chat,
-                incomingBody = bodyClean,
-                senderName = message.senderName,
-                sourceChannel = message.sourceChannel,
-                startedAt = startedAt
+            // 11. Daily Safety Limit Check (Default 120 replies/day)
+            if (dailyReplyCounter.get() >= settings.waDailyReplyLimit) {
+                appendEvent(
+                    "LIMIT",
+                    chat.displayName,
+                    "Daily limit (${settings.waDailyReplyLimit}) reached — saved message only.",
+                    1L
+                )
+                return
+            }
+
+            // 12. Route Group vs DM (with Zero-Token Media & Cooldowns)
+            if (message.isGroup) {
+                handleGroupAiFlow(
+                    chat = chat,
+                    message = message,
+                    bodyClean = bodyClean,
+                    settings = settings,
+                    dhaka = dhaka,
+                    startedAt = startedAt
+                )
+            } else {
+                handleDmAiFlow(
+                    chat = chat,
+                    message = message,
+                    bodyClean = bodyClean,
+                    policy = policy,
+                    prevTurnAt = prevTurnAt,
+                    settings = settings,
+                    dhaka = dhaka,
+                    startedAt = startedAt
+                )
+            }
+        }
+    }
+
+    private suspend fun handleDmAiFlow(
+        chat: WhatsAppChatEntity,
+        message: WaIncomingMessage,
+        bodyClean: String,
+        policy: WaContactPolicy,
+        prevTurnAt: Long,
+        settings: AppSettings,
+        dhaka: WaDhakaClockSnapshot,
+        startedAt: Long
+    ) {
+        // Cooldown check per contact (3000..5000ms, or 2000ms for long_engage)
+        val cooldown = WaAntiBanCalculator.effectiveDmCooldownMs(settings.waDmCooldownMs, policy)
+        val lastAt = lastDmReplyAtByChat[chat.chatKey] ?: 0L
+        if (startedAt - lastAt < cooldown) {
+            appendEvent("COOLDOWN", chat.displayName, "DM cooldown active (${cooldown}ms) — skipped double reply.", 1L)
+            return
+        }
+
+        // Zero-Token Media / Sticker handling in DM
+        val isMediaOnly = message.mediaType != "NONE" && (bodyClean.startsWith("[") || message.isSticker)
+        if (isMediaOnly) {
+            val mediaRes = WaZeroTokenMediaAnalyzer.analyze(
+                mediaType = message.mediaType,
+                width = message.mediaWidth,
+                height = message.mediaHeight,
+                durationSec = message.mediaDurationSec,
+                mimeType = message.mediaMime,
+                caption = bodyClean.removeSurrounding("[", "]"),
+                stickerExif = message.stickerEmojiOrExif,
+                quotedText = message.quotedText,
+                isStory = false
             )
+            if (message.sourceChannel == "WA_WEB") {
+                webBridge.sendReactionToMessage(chat.displayName, message.domMessageId, mediaRes.suggestedEmoji)
+            }
+            sendReplyWithHumanSimulation(
+                chat = chat,
+                replyText = mediaRes.suggestedHumanReply,
+                sourceChannel = message.sourceChannel,
+                domMessageId = message.domMessageId,
+                isGroup = false,
+                forceQuote = false,
+                startedAt = startedAt,
+                tag = "MEDIA_0TOK"
+            )
+            lastDmReplyAtByChat[chat.chatKey] = System.currentTimeMillis()
+            return
+        }
+
+        val timeLapse = WaTimeContextHelper.classifyTimeLapse(prevTurnAt, startedAt)
+        val tone = WaTone.fromKey(settings.waTone)
+
+        // Policy: HOLD_WAIT uses 0 API tokens!
+        if (policy == WaContactPolicy.HOLD_WAIT) {
+            val holdReply = WaBrainPromptBuilder.buildOfflineEmotionalFallback(
+                incomingBody = bodyClean,
+                tone = tone,
+                dhaka = dhaka,
+                timeLapse = timeLapse,
+                policy = policy,
+                firstGreetingTemplate = settings.waFirstGreetingTemplate
+            )
+            sendReplyWithHumanSimulation(
+                chat = chat,
+                replyText = holdReply,
+                sourceChannel = message.sourceChannel,
+                domMessageId = message.domMessageId,
+                isGroup = false,
+                forceQuote = false,
+                startedAt = startedAt,
+                tag = "HOLD_0TOK"
+            )
+            lastDmReplyAtByChat[chat.chatKey] = System.currentTimeMillis()
+            return
+        }
+
+        _state.update { it.copy(isGeneratingReply = true) }
+        try {
+            if (!settings.waAiBrainEnabled) {
+                val offReply = WaBrainPromptBuilder.buildOfflineEmotionalFallback(
+                    incomingBody = bodyClean,
+                    tone = tone,
+                    dhaka = dhaka,
+                    timeLapse = timeLapse,
+                    policy = policy,
+                    firstGreetingTemplate = settings.waFirstGreetingTemplate
+                )
+                sendReplyWithHumanSimulation(
+                    chat = chat,
+                    replyText = offReply,
+                    sourceChannel = message.sourceChannel,
+                    domMessageId = message.domMessageId,
+                    isGroup = false,
+                    forceQuote = null,
+                    startedAt = startedAt,
+                    tag = "OFFLINE_FALLBACK"
+                )
+                lastDmReplyAtByChat[chat.chatKey] = System.currentTimeMillis()
+                return
+            }
+
+            // Local Mini AI fast-path (only when normal policy, no custom topic, and not a fresh unknown contact)
+            if (settings.miniAiEnabled && miniAiBrain != null &&
+                chat.customTopicPrompt.isBlank() && policy == WaContactPolicy.NORMAL &&
+                timeLapse != WaTimeLapseCategory.NEW_CONTACT
+            ) {
+                val miniHit = miniAiBrain.inferReply(
+                    query = bodyClean,
+                    minConfidence = (settings.miniAiTokenSaverConfidence + 0.04f).coerceAtMost(0.90f),
+                    channel = "WHATSAPP"
+                )
+                if (miniHit != null) {
+                    sendReplyWithHumanSimulation(
+                        chat = chat,
+                        replyText = miniHit.reply,
+                        sourceChannel = message.sourceChannel,
+                        domMessageId = message.domMessageId,
+                        isGroup = false,
+                        forceQuote = null,
+                        startedAt = startedAt,
+                        tag = "MINI_AI"
+                    )
+                    lastDmReplyAtByChat[chat.chatKey] = System.currentTimeMillis()
+                    return
+                }
+            }
+
+            val recentHistory = repository.getRecentWhatsAppMessages(chat.chatKey, limit = 18)
+            val agentMemories = repository.getMemorySnapshot().take(5).map { "${it.memoryKey}: ${it.content}" }
+            val dialect = WaDialectHelper.detectDistrictOrLanguage(bodyClean, chat.lastSummary)
+            val systemPrompt = WaBrainPromptBuilder.buildDmSystemPrompt(
+                basePersona = settings.waBotPersona,
+                chatName = chat.displayName,
+                tone = tone,
+                policy = policy,
+                dhaka = dhaka,
+                timeLapse = timeLapse,
+                detectedDialect = dialect,
+                lastSummary = chat.lastSummary,
+                firstGreetingTemplate = settings.waFirstGreetingTemplate,
+                ownerBoundaries = settings.waOwnerBoundaries,
+                customTopicPrompt = chat.customTopicPrompt,
+                ownerMemoryLines = agentMemories
+            )
+
+            val conversation = mutableListOf<AiMessage>()
+            recentHistory.dropLast(1).forEach { msg ->
+                if (msg.messageType == "MODERATION" || msg.messageType == "COMMAND") return@forEach
+                conversation.add(
+                    AiMessage(
+                        role = if (msg.isFromMe) "assistant" else "user",
+                        content = msg.body
+                    )
+                )
+            }
+            conversation.add(AiMessage("user", bodyClean))
+
+            val aiResult = aiRouter.complete(
+                settings = settings,
+                complexity = TaskComplexity.SIMPLE,
+                systemPrompt = systemPrompt,
+                messages = conversation,
+                tools = emptyList(),
+                fastMode = true
+            )
+
+            val raw = aiResult.getOrNull()?.text.orEmpty()
+            val parsedJson = WaBrainPromptBuilder.parseDmAiJson(raw, fallbackDialect = dialect)
+            val finalReply = parsedJson?.replyText?.takeIf { it.isNotBlank() }
+                ?: WaBrainPromptBuilder.buildOfflineEmotionalFallback(
+                    incomingBody = bodyClean,
+                    tone = tone,
+                    dhaka = dhaka,
+                    timeLapse = timeLapse,
+                    policy = policy,
+                    firstGreetingTemplate = settings.waFirstGreetingTemplate
+                )
+
+            if (parsedJson != null && parsedJson.noteSummary.isNotBlank()) {
+                saveOwnerNote(
+                    chatName = chat.displayName,
+                    summary = parsedJson.noteSummary,
+                    urgency = parsedJson.noteUrgency,
+                    settings = settings
+                )
+            }
+            if (parsedJson != null && (parsedJson.detectedDistrict.isNotBlank() || parsedJson.noteSummary.isNotBlank())) {
+                val updatedSummary = listOfNotNull(
+                    parsedJson.detectedDistrict.takeIf { it.isNotBlank() }?.let { "Dialect: $it" },
+                    parsedJson.noteSummary.takeIf { it.isNotBlank() } ?: chat.lastSummary.takeIf { it.isNotBlank() }
+                ).joinToString(" | ").take(240)
+                if (updatedSummary.isNotBlank()) {
+                    repository.upsertWhatsAppChat(chat.copy(lastSummary = updatedSummary))
+                }
+            }
+
+            if (settings.miniAiEnabled && raw.isNotBlank() && finalReply.isNotBlank()) {
+                miniAiBrain?.learnFromCloudTurn(bodyClean, finalReply, channel = "WHATSAPP")
+            }
+
+            sendReplyWithHumanSimulation(
+                chat = chat,
+                replyText = finalReply,
+                sourceChannel = message.sourceChannel,
+                domMessageId = message.domMessageId,
+                isGroup = false,
+                forceQuote = null,
+                startedAt = startedAt,
+                tag = if (raw.isNotBlank()) "AI_REPLY" else "SMART_FALLBACK"
+            )
+            lastDmReplyAtByChat[chat.chatKey] = System.currentTimeMillis()
+        } finally {
+            _state.update { it.copy(isGeneratingReply = false) }
+        }
+    }
+
+    private suspend fun handleGroupAiFlow(
+        chat: WhatsAppChatEntity,
+        message: WaIncomingMessage,
+        bodyClean: String,
+        settings: AppSettings,
+        dhaka: WaDhakaClockSnapshot,
+        startedAt: Long
+    ) {
+        if (!settings.waGroupAiEnabled || !settings.waAiBrainEnabled) return
+        val groupMode = WaGroupAiMode.fromKey(chat.groupAiMode.ifBlank { settings.waGroupAiMode })
+        val ownerMentionedByName = settings.waOwnerName.isNotBlank() &&
+            bodyClean.contains(settings.waOwnerName, ignoreCase = true)
+        val isMentionOrQuote = message.isMentioningMe || message.isQuotingMe || ownerMentionedByName
+
+        if (groupMode == WaGroupAiMode.MENTION_ONLY && !isMentionOrQuote) {
+            return
+        }
+
+        // Low-value 1-word pings in smart_blend stay silent
+        val lowValueWords = setOf("ok", "okay", "hmm", "hm", "hlw", "hi", "k", "kk", "oh", "আচ্ছা", "হুম", "ওকে")
+        val targetConfig = WaGroupTargetConfig.fromJson(chat.groupTargetConfigJson)
+        val hasTargetMission = targetConfig != null && targetConfig.target.isNotBlank()
+        val effectiveCooldown = WaAntiBanCalculator.effectiveGroupCooldownMs(settings.waGroupCooldownMs, hasTargetMission)
+        val lastGroupAt = lastGroupReplyAtByChat[chat.chatKey] ?: 0L
+        val onCooldown = (startedAt - lastGroupAt) < effectiveCooldown
+
+        if (groupMode == WaGroupAiMode.SMART_BLEND && bodyClean.lowercase() in lowValueWords && !isMentionOrQuote) {
+            return
+        }
+
+        // Handle media/sticker in Group with zero-token reaction (and optional short line if not on cooldown)
+        val isMediaGroup = message.mediaType != "NONE" && (bodyClean.startsWith("[") || message.isSticker)
+        if (isMediaGroup) {
+            val mediaRes = WaZeroTokenMediaAnalyzer.analyze(
+                mediaType = message.mediaType,
+                width = message.mediaWidth,
+                height = message.mediaHeight,
+                durationSec = message.mediaDurationSec,
+                mimeType = message.mediaMime,
+                caption = bodyClean.removeSurrounding("[", "]"),
+                stickerExif = message.stickerEmojiOrExif,
+                quotedText = message.quotedText,
+                isStory = false
+            )
+            if (message.sourceChannel == "WA_WEB") {
+                webBridge.sendReactionToMessage(chat.displayName, message.domMessageId, mediaRes.suggestedEmoji)
+                appendEvent("REACT", chat.displayName, "${message.senderName}: reacted ${mediaRes.suggestedEmoji}", 1L)
+            }
+            if (!onCooldown && (isMentionOrQuote || groupMode == WaGroupAiMode.ACTIVE_CHAT)) {
+                sendReplyWithHumanSimulation(
+                    chat = chat,
+                    replyText = mediaRes.suggestedHumanReply,
+                    sourceChannel = message.sourceChannel,
+                    domMessageId = message.domMessageId,
+                    isGroup = true,
+                    forceQuote = true,
+                    startedAt = startedAt,
+                    tag = "GROUP_MEDIA"
+                )
+                lastGroupReplyAtByChat[chat.chatKey] = System.currentTimeMillis()
+            }
+            return
+        }
+
+        // During Group Cooldown -> never send text; react with tasteful emoji only if worthy
+        if (onCooldown) {
+            if (message.sourceChannel == "WA_WEB" && bodyClean.length >= 8) {
+                val emoji = WaZeroTokenMediaAnalyzer.groupReactionPool.random()
+                webBridge.sendReactionToMessage(chat.displayName, message.domMessageId, emoji)
+                appendEvent("REACT", chat.displayName, "Cooldown emoji $emoji -> ${message.senderName}", 1L)
+            }
+            return
+        }
+
+        _state.update { it.copy(isGeneratingReply = true) }
+        try {
+            val dialect = WaDialectHelper.detectDistrictOrLanguage(bodyClean, chat.lastSummary)
+            val tone = WaTone.fromKey(settings.waTone)
+            val systemPrompt = WaBrainPromptBuilder.buildGroupSystemPrompt(
+                groupName = chat.displayName,
+                senderName = message.senderName,
+                groupMode = groupMode,
+                tone = tone,
+                dhaka = dhaka,
+                detectedDialect = dialect,
+                customGroupPrompt = chat.customTopicPrompt,
+                targetConfig = targetConfig,
+                isMentionedOrQuoted = isMentionOrQuote
+            )
+            val history = repository.getRecentWhatsAppMessages(chat.chatKey, limit = 16)
+            val convo = history.dropLast(1).map {
+                AiMessage(if (it.isFromMe) "assistant" else "user", if (it.isFromMe) it.body else "${it.senderName}: ${it.body}")
+            } + AiMessage("user", "${message.senderName}: $bodyClean")
+
+            val aiRes = aiRouter.complete(
+                settings = settings,
+                complexity = TaskComplexity.SIMPLE,
+                systemPrompt = systemPrompt,
+                messages = convo,
+                tools = emptyList(),
+                fastMode = true
+            )
+            val raw = aiRes.getOrNull()?.text.orEmpty()
+            val parsed = WaBrainPromptBuilder.parseGroupAiJson(raw)
+                ?: if (isMentionOrQuote) {
+                    WaGroupAiJsonResult(
+                        action = "reply_and_react",
+                        replyText = WaBrainPromptBuilder.buildOfflineEmotionalFallback(
+                            incomingBody = bodyClean,
+                            tone = tone,
+                            dhaka = dhaka,
+                            timeLapse = WaTimeLapseCategory.ACTIVE_CHAT,
+                            policy = WaContactPolicy.NORMAL,
+                            firstGreetingTemplate = settings.waFirstGreetingTemplate
+                        ),
+                        reactionEmoji = "👀",
+                        shouldQuote = true
+                    )
+                } else {
+                    WaGroupAiJsonResult(action = "silent")
+                }
+
+            if (parsed.action == "silent") return
+
+            if ((parsed.action == "react" || parsed.action == "reply_and_react") &&
+                parsed.reactionEmoji.isNotBlank() &&
+                message.sourceChannel == "WA_WEB"
+            ) {
+                webBridge.sendReactionToMessage(chat.displayName, message.domMessageId, parsed.reactionEmoji)
+                appendEvent("REACT", chat.displayName, "${parsed.reactionEmoji} -> ${message.senderName}", 1L)
+            }
+
+            if ((parsed.action == "reply" || parsed.action == "reply_and_react") && parsed.replyText.isNotBlank()) {
+                sendReplyWithHumanSimulation(
+                    chat = chat,
+                    replyText = parsed.replyText,
+                    sourceChannel = message.sourceChannel,
+                    domMessageId = message.domMessageId,
+                    isGroup = true,
+                    forceQuote = parsed.shouldQuote || isMentionOrQuote,
+                    startedAt = startedAt,
+                    tag = "GROUP_AI"
+                )
+                lastGroupReplyAtByChat[chat.chatKey] = System.currentTimeMillis()
+            }
+        } finally {
+            _state.update { it.copy(isGeneratingReply = false) }
+        }
+    }
+
+    private suspend fun handleIncomingStory(message: WaIncomingMessage, startedAt: Long) {
+        val settings = settingsStore.settings.first()
+        if (!settings.waBotEnabled) return
+        val poster = message.posterJidOrName.ifBlank { message.senderName }.trim()
+        if (poster.isBlank()) return
+
+        if (settings.waStoryWhitelistMode.equals("selected_only", ignoreCase = true)) {
+            val allowedList = settings.waStoryWhitelistContacts.split(',', '\n')
+                .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() }
+            val posterDigits = WaAccessGuard.extractPhoneDigits(poster)
+            val matched = allowedList.any { entry ->
+                poster.lowercase().contains(entry) ||
+                    (posterDigits.length >= 8 && WaAccessGuard.phoneMatches(posterDigits, entry))
+            }
+            if (!matched) return
+        }
+
+        val lastStoryAt = lastStoryReplyAtByPoster[poster.lowercase()] ?: 0L
+        if (startedAt - lastStoryAt < settings.waStoryCooldownMs) return
+
+        val analysis = WaZeroTokenMediaAnalyzer.analyze(
+            mediaType = message.mediaType.ifBlank { "IMAGE" },
+            width = message.mediaWidth,
+            height = message.mediaHeight,
+            durationSec = message.mediaDurationSec,
+            mimeType = message.mediaMime,
+            caption = message.body,
+            stickerExif = message.stickerEmojiOrExif,
+            quotedText = "",
+            isStory = true
+        )
+        if (enableHumanTypingDelays) {
+            delay(WaAntiBanCalculator.humanReadingDelayMs())
+        }
+        val customNote = settings.waStoryCustomPrompt.trim()
+        val finalReply = if (customNote.isNotBlank() && settings.waAiBrainEnabled) {
+            val res = aiRouter.complete(
+                settings = settings,
+                complexity = TaskComplexity.SIMPLE,
+                systemPrompt = "Reply naturally in 1 very short Bangla/English line to $poster's WhatsApp Story (${analysis.summary}). Extra rule: $customNote",
+                messages = listOf(AiMessage("user", message.body.ifBlank { analysis.summary })),
+                tools = emptyList(),
+                fastMode = true
+            )
+            WaAccessGuard.sanitizeHumanReply(res.getOrNull()?.text.orEmpty()).ifBlank { analysis.suggestedHumanReply }
+        } else {
+            analysis.suggestedHumanReply
+        }
+
+        val chat = ensureChatRecord(poster, isGroup = false, preview = "[Story] ${analysis.summary}", settings = settings)
+        if (WaAntiBanCalculator.isTakeoverPaused(chat.takeoverPausedUntil, startedAt)) return
+
+        if (message.sourceChannel == "WA_WEB") {
+            webBridge.sendReactionToMessage(poster, message.domMessageId, analysis.suggestedEmoji)
+        }
+        val sent = dispatchReply(chat.chatKey, poster, finalReply, message.sourceChannel, message.domMessageId)
+        if (sent.isSuccess) {
+            dailyReplyCounter.incrementAndGet()
+            lastStoryReplyAtByPoster[poster.lowercase()] = System.currentTimeMillis()
+            recordOutgoingBotMessage(chat, finalReply, "STORY_REPLY", System.currentTimeMillis() - startedAt)
+            appendEvent("STORY", poster, "Reacted ${analysis.suggestedEmoji} + '$finalReply'", System.currentTimeMillis() - startedAt)
+        }
+    }
+
+    private suspend fun handleSelfChatCommand(
+        cmd: WaSelfChatCommand,
+        selfChatName: String,
+        rawText: String,
+        settings: AppSettings,
+        dhaka: WaDhakaClockSnapshot,
+        startedAt: Long
+    ) {
+        val reply = when (cmd) {
+            is WaSelfChatCommand.HelpMenu -> WhatsAppSelfChatCopilotParser.buildHelpGuide()
+            is WaSelfChatCommand.StatusReport -> {
+                val allChats = repository.getAllWhatsAppChatsSnapshot()
+                val takeovers = allChats.count { WaAntiBanCalculator.isTakeoverPaused(it.takeoverPausedUntil, startedAt) }
+                val unreadNotes = WaOwnerNote.parseList(settings.waOwnerNotesJson).count { !it.read }
+                val memInfo = ActivityManager.MemoryInfo().also {
+                    (context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.getMemoryInfo(it)
+                }
+                val availMb = memInfo.availMem / (1024L * 1024L)
+                val totalMb = memInfo.totalMem / (1024L * 1024L)
+                """
+                📊 *System & Bot Live Report*
+                • WA Web: ${webBridge.linkStatus.value.label}
+                • BG Notification: ${if (_state.value.notificationAccessGranted) "Active" else "Off"}
+                • Dhaka Clock: ${dhaka.weekdayShort} ${dhaka.timeLabel} (${dhaka.phase.label})
+                • Free RAM: ${availMb}MB / ${totalMb}MB
+                • Daily Replies: ${dailyReplyCounter.get()} / ${settings.waDailyReplyLimit}
+                • Auto-Reply: ${if (!settings.waWhitelistOnlyMode && settings.waDefaultAutoReplyDm) "All DMs" else "Whitelist"} | Group AI: ${if (settings.waGroupAiEnabled) "ON" else "OFF"} | Brain: ${if (settings.waAiBrainEnabled) "ON" else "OFF"}
+                • Active Tone: ${settings.waTone}
+                • Unread Owner Notes: $unreadNotes | Active Takeovers: $takeovers
+                """.trimIndent()
+            }
+            is WaSelfChatCommand.SetAutoReply -> {
+                settingsStore.updateWhatsAppBotConfig(
+                    enabled = cmd.enable || settings.waBotEnabled,
+                    defaultAutoReplyDm = cmd.enable,
+                    whitelistOnlyMode = !cmd.enable
+                )
+                if (cmd.enable) "✅ সব DM-এ অটো-রিপ্লাই চালু হয়েছে (Owner Lock নিরাপদ)।" else "⏸️ গ্লোবাল অটো-রিপ্লাই অফ করা হয়েছে (Whitelist মোড)।"
+            }
+            is WaSelfChatCommand.SetGroupAi -> {
+                settingsStore.updateWhatsAppBotConfig(groupAiEnabled = cmd.enable)
+                if (cmd.enable) "✅ গ্রুপ AI ক্লোন চালু হয়েছে।" else "⏸️ গ্রুপ AI ক্লোন অফ করা হয়েছে।"
+            }
+            is WaSelfChatCommand.SetAiBrain -> {
+                settingsStore.updateWhatsAppBotConfig(aiBrainEnabled = cmd.enable)
+                if (cmd.enable) "🧠 Cloud AI Brain চালু হয়েছে।" else "🛡️ AI Brain বন্ধ — এখন অফলাইন ইমোশনাল ফলব্যাক ব্যবহার হবে।"
+            }
+            is WaSelfChatCommand.SetTone -> {
+                settingsStore.updateWhatsAppBotConfig(tone = cmd.tone.key)
+                "🎭 টোন আপডেট হয়েছে: *${cmd.tone.banglaLabel}* (`${cmd.tone.key}`)"
+            }
+            is WaSelfChatCommand.SetDailyLimit -> {
+                settingsStore.updateWhatsAppBotConfig(dailyReplyLimit = cmd.limit)
+                "🛡️ ডেইলি সেফটি রিপ্লাই লিমিট সেট হয়েছে: *${cmd.limit} replies/day*"
+            }
+            is WaSelfChatCommand.ClearTakeovers -> {
+                val all = repository.getAllWhatsAppChatsSnapshot()
+                var cleared = 0
+                for (c in all) {
+                    if (c.takeoverPausedUntil > 0L) {
+                        repository.upsertWhatsAppChat(c.copy(takeoverPausedUntil = 0L))
+                        cleared++
+                    }
+                }
+                refreshRuntimeCounters(settings)
+                "🧹 সব টেকওভার পজ ($cleared টি চ্যাট) ক্লিয়ার করা হয়েছে — AI আবার সক্রিয়।"
+            }
+            is WaSelfChatCommand.SetStoryMode -> {
+                settingsStore.updateWhatsAppBotConfig(storyWhitelistMode = cmd.mode)
+                if (cmd.mode == "all") "👁️ স্টোরি অটো-রিয়্যাক্ট: এখন *সবার* স্টোরিতে চালু।"
+                else "🎯 স্টোরি অটো-রিয়্যাক্ট: শুধু *সিলেক্টেড* কন্ট্যাক্টে চালু।"
+            }
+            is WaSelfChatCommand.SetContactPolicy -> {
+                val targetChat = findMatchingChatRecord(cmd.targetPhoneOrName, isGroup = false)
+                    ?: ensureChatRecord(cmd.targetPhoneOrName, isGroup = false, preview = "", settings = settings)
+                val autoEn = cmd.policy != WaContactPolicy.MUTE_AI
+                repository.upsertWhatsAppChat(
+                    targetChat.copy(
+                        contactPolicy = cmd.policy.key,
+                        autoReplyEnabled = autoEn
+                    )
+                )
+                "✅ *${targetChat.displayName}* রুল আপডেট: *${cmd.policy.banglaLabel}* (`${cmd.policy.key}`)"
+            }
+            is WaSelfChatCommand.MuteOneAllowOthers -> {
+                val targetChat = findMatchingChatRecord(cmd.targetPhoneOrName, isGroup = false)
+                    ?: ensureChatRecord(cmd.targetPhoneOrName, isGroup = false, preview = "", settings = settings)
+                repository.upsertWhatsAppChat(
+                    targetChat.copy(
+                        contactPolicy = WaContactPolicy.MUTE_AI.key,
+                        autoReplyEnabled = false
+                    )
+                )
+                settingsStore.updateWhatsAppBotConfig(whitelistOnlyMode = false, defaultAutoReplyDm = true)
+                "🔇 *${targetChat.displayName}* মিউট করা হয়েছে (কোনো SMS যাবে না) এবং বাকি সব DM-এ অটো-রিপ্লাই চালু করা হয়েছে।"
+            }
+            is WaSelfChatCommand.GroupSetAntiLink -> {
+                val grp = findMatchingChatRecord(cmd.groupName, isGroup = true)
+                    ?: ensureChatRecord(cmd.groupName, isGroup = true, preview = "", settings = settings)
+                repository.upsertWhatsAppChat(grp.copy(antiLinkEnabled = cmd.enable))
+                "✅ '${grp.displayName}' গ্রুপে Anti-Link ${if (cmd.enable) "চালু" else "বন্ধ"} করা হয়েছে।"
+            }
+            is WaSelfChatCommand.GroupSetAi -> {
+                val grp = findMatchingChatRecord(cmd.groupName, isGroup = true)
+                    ?: ensureChatRecord(cmd.groupName, isGroup = true, preview = "", settings = settings)
+                repository.upsertWhatsAppChat(grp.copy(autoReplyEnabled = cmd.enable))
+                "✅ '${grp.displayName}' গ্রুপে Group AI ${if (cmd.enable) "চালু" else "বন্ধ"} করা হয়েছে।"
+            }
+            is WaSelfChatCommand.GroupKickMember -> {
+                val res = webBridge.kickGroupMember(cmd.groupName, cmd.memberTarget)
+                res.fold(
+                    onSuccess = { "✅ $it" },
+                    onFailure = { "⚠️ ${it.message ?: "কিক করা যায়নি"}" }
+                )
+            }
+            is WaSelfChatCommand.GroupMentionSay -> {
+                val res = webBridge.sendGroupMentionMessage(cmd.groupName, cmd.mentionTarget, cmd.message)
+                res.fold(
+                    onSuccess = { "✅ $it" },
+                    onFailure = { "⚠️ ${it.message ?: "মেনশন মেসেজ পাঠানো যায়নি"}" }
+                )
+            }
+            is WaSelfChatCommand.DraftMessage -> {
+                val draftText = if (settings.waAiBrainEnabled) {
+                    val res = aiRouter.complete(
+                        settings = settings,
+                        complexity = TaskComplexity.SIMPLE,
+                        systemPrompt = "Write one natural, ready-to-send WhatsApp message in Bangla/English based on the user's request. Return ONLY the message text.",
+                        messages = listOf(AiMessage("user", cmd.topic)),
+                        tools = emptyList(),
+                        fastMode = true
+                    )
+                    WaAccessGuard.sanitizeHumanReply(res.getOrNull()?.text.orEmpty())
+                        .ifBlank { "হ্যালো, ${cmd.topic} সম্পর্কে একটু কথা বলতে চাচ্ছিলাম—সময় হলে জানাবেন।" }
+                } else {
+                    "হ্যালো, ${cmd.topic} সম্পর্কে একটু কথা বলতে চাচ্ছিলাম—সময় হলে জানাবেন।"
+                }
+                pendingSelfChatDraft = draftText
+                "📝 *ড্রাফট প্রস্তুত:*\n\"$draftText\"\n\n👉 পাঠাতে লিখুন: `017... কে পাঠাও` অথবা বাতিল করতে `বাতিল` লিখুন।"
+            }
+            is WaSelfChatCommand.CancelPendingDraft -> {
+                val had = pendingSelfChatDraft.isNotBlank()
+                pendingSelfChatDraft = ""
+                if (had) "❌ পেন্ডিং ড্রাফট বাতিল করা হয়েছে।" else "ℹ️ কোনো পেন্ডিং ড্রাফট নেই।"
+            }
+            is WaSelfChatCommand.SendToTarget -> {
+                val textToSend = cmd.message.ifBlank { pendingSelfChatDraft }
+                if (textToSend.isBlank()) {
+                    "⚠️ পাঠানোর মতো কোনো মেসেজ বা ড্রাফট নেই।"
+                } else {
+                    pendingSelfChatDraft = ""
+                    val res = sendManualOrAiMessage(
+                        targetChatName = cmd.target,
+                        isGroup = false,
+                        messageOrPrompt = textToSend,
+                        composeWithAi = false
+                    )
+                    res.fold(
+                        onSuccess = { "✅ $it" },
+                        onFailure = { "⚠️ পাঠানো যায়নি: ${it.message}" }
+                    )
+                }
+            }
+            is WaSelfChatCommand.MediaDiagnosticReport -> {
+                val allChats = repository.getAllWhatsAppChatsSnapshot()
+                val mutedCount = allChats.count { WaContactPolicy.fromKey(it.contactPolicy) == WaContactPolicy.MUTE_AI }
+                val takeovers = allChats.count { WaAntiBanCalculator.isTakeoverPaused(it.takeoverPausedUntil, startedAt) }
+                """
+                🩺 *Media & Diagnostic Check (0 Tokens)*
+                • WA Web: ${webBridge.linkStatus.value.label}
+                • Notification Quick-Reply: ${if (_state.value.notificationAccessGranted) "Ready" else "Disabled"}
+                • Daily Limit: ${dailyReplyCounter.get()}/${settings.waDailyReplyLimit}
+                • Blockers -> Takeover Pauses: $takeovers | Muted Contacts: $mutedCount | AI Brain: ${settings.waAiBrainEnabled}
+                • Anti-Ban Mode: Active (800-1800ms read + human typing)
+                """.trimIndent()
+            }
+        }
+
+        val normOut = WaAccessGuard.normalizeTextForDedup(reply)
+        recentSelfBotTextCache[normOut] = System.currentTimeMillis()
+        val sent = dispatchReply(WaChatKeyHelper.normalize(selfChatName, false), selfChatName, reply, "WA_WEB", "")
+        val latency = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+        if (sent.isSuccess) {
+            _state.update { it.copy(commandsExecutedCount = it.commandsExecutedCount + 1, lastLatencyMs = latency) }
+            appendEvent("COPILOT", selfChatName, "${rawText.take(28)} -> OK", latency)
+        } else {
+            appendEvent("COPILOT_LOG", selfChatName, reply.take(120), latency)
         }
     }
 
@@ -391,28 +1151,51 @@ class WhatsAppBotEngine(
         chat: WhatsAppChatEntity,
         message: WaIncomingMessage,
         settings: AppSettings,
+        dhaka: WaDhakaClockSnapshot,
         startedAt: Long
     ) {
         val replyText: String = when (cmd) {
             is WaCommandAction.ToggleAntiLink -> {
-                repository.upsertWhatsAppChat(chat.copy(antiLinkEnabled = cmd.enable))
-                if (cmd.enable) "✅ Anti-Link চালু হয়েছে — এই চ্যাটে লিংক দিলে অটো-ডিলিট হবে।"
-                else "⚪ Anti-Link বন্ধ করা হয়েছে।"
+                if (cmd.queryOnly) {
+                    "🛡️ Anti-Link বর্তমানে ${if (chat.antiLinkEnabled) "ON" else "OFF"} আছে।"
+                } else {
+                    repository.upsertWhatsAppChat(chat.copy(antiLinkEnabled = cmd.enable))
+                    if (cmd.enable) "✅ Anti-Link চালু হয়েছে — এই চ্যাটে লিংক দিলে অটো-ডিলিট হবে।"
+                    else "⚪ Anti-Link বন্ধ করা হয়েছে।"
+                }
             }
             is WaCommandAction.ToggleAntiSticker -> {
                 repository.upsertWhatsAppChat(chat.copy(antiStickerEnabled = cmd.enable))
-                if (cmd.enable) "✅ Anti-Sticker চালু হয়েছে।"
-                else "⚪ Anti-Sticker বন্ধ করা হয়েছে।"
+                if (cmd.enable) "✅ Anti-Sticker চালু হয়েছে।" else "⚪ Anti-Sticker বন্ধ করা হয়েছে।"
             }
             is WaCommandAction.ToggleAntiForward -> {
                 repository.upsertWhatsAppChat(chat.copy(antiForwardEnabled = cmd.enable))
-                if (cmd.enable) "✅ Anti-Forward চালু হয়েছে।"
-                else "⚪ Anti-Forward বন্ধ করা হয়েছে।"
+                if (cmd.enable) "✅ Anti-Forward চালু হয়েছে।" else "⚪ Anti-Forward বন্ধ করা হয়েছে।"
             }
             is WaCommandAction.ToggleAutoReply -> {
-                repository.upsertWhatsAppChat(chat.copy(autoReplyEnabled = cmd.enable))
-                if (cmd.enable) "✅ '${chat.displayName}'-এ AI অটো-রিপ্লাই চালু হয়েছে।"
-                else "⏸️ '${chat.displayName}'-এ অটো-রিপ্লাই বন্ধ করা হয়েছে।"
+                if (cmd.queryOnly) {
+                    "🤖 '${chat.displayName}' Auto-Reply বর্তমানে ${if (chat.autoReplyEnabled) "ON" else "OFF"}।"
+                } else {
+                    repository.upsertWhatsAppChat(chat.copy(autoReplyEnabled = cmd.enable))
+                    if (cmd.enable) "✅ '${chat.displayName}'-এ AI অটো-রিপ্লাই চালু হয়েছে।"
+                    else "⏸️ '${chat.displayName}'-এ অটো-রিপ্লাই বন্ধ করা হয়েছে।"
+                }
+            }
+            is WaCommandAction.ToggleGroupAi -> {
+                when {
+                    cmd.queryOnly -> "🧠 Group AI: Global=${if (settings.waGroupAiEnabled) "ON" else "OFF"}, Mode=${chat.groupAiMode}"
+                    cmd.mode != null -> {
+                        repository.upsertWhatsAppChat(chat.copy(groupAiMode = cmd.mode, autoReplyEnabled = true))
+                        settingsStore.updateWhatsAppBotConfig(groupAiEnabled = true, groupAiMode = cmd.mode)
+                        "🎭 গ্রুপ AI মোড সেট হয়েছে: *${cmd.mode}*"
+                    }
+                    cmd.enable != null -> {
+                        repository.upsertWhatsAppChat(chat.copy(autoReplyEnabled = cmd.enable))
+                        settingsStore.updateWhatsAppBotConfig(groupAiEnabled = cmd.enable)
+                        if (cmd.enable) "✅ Group AI চালু হয়েছে।" else "⏸️ Group AI বন্ধ করা হয়েছে।"
+                    }
+                    else -> "ℹ️ .groupai on | off | mode smart|mention|active"
+                }
             }
             is WaCommandAction.ToggleCommands -> {
                 repository.upsertWhatsAppChat(chat.copy(commandsEnabled = cmd.enable))
@@ -420,31 +1203,46 @@ class WhatsAppBotEngine(
             }
             is WaCommandAction.Ping -> {
                 val ms = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
-                "⚡ Online (${ms}ms • ${aiRouter.getActiveLabel(settings)} • Owner Lock Active)"
+                "⚡ Online (${ms}ms • ${dhaka.timeLabel} Dhaka • Daily ${dailyReplyCounter.get()}/${settings.waDailyReplyLimit} • ${aiRouter.getActiveLabel(settings)})"
             }
             is WaCommandAction.ShowStatus -> {
-                val antiLink = if (chat.antiLinkEnabled) "ON" else "OFF"
-                val antiSticker = if (chat.antiStickerEnabled) "ON" else "OFF"
-                val antiFwd = if (chat.antiForwardEnabled) "ON" else "OFF"
-                val autoReply = if (chat.autoReplyEnabled) "ON" else "OFF"
                 """
                 📊 *${chat.displayName}* Status:
-                • Auto-Reply: $autoReply | Whitelist Mode: ${if (settings.waWhitelistOnlyMode) "STRICT" else "OPEN"}
-                • Anti-Link: $antiLink | Anti-Sticker: $antiSticker | Anti-Forward: $antiFwd
-                • Owner-Only Access: ${if (settings.waOwnerOnlyCommands) "ON" else "OFF"}
+                • Auto-Reply: ${if (chat.autoReplyEnabled) "ON" else "OFF"} | Policy: ${chat.contactPolicy}
+                • Group AI Mode: ${chat.groupAiMode} | Whitelist: ${if (settings.waWhitelistOnlyMode) "STRICT" else "OPEN"}
+                • Anti-Link: ${if (chat.antiLinkEnabled) "ON" else "OFF"} | Anti-Sticker: ${if (chat.antiStickerEnabled) "ON" else "OFF"}
+                • Daily Replies: ${dailyReplyCounter.get()}/${settings.waDailyReplyLimit} | Tone: ${settings.waTone}
                 • AI Brain: ${aiRouter.getActiveLabel(settings)}
                 """.trimIndent()
             }
             is WaCommandAction.ShowHelp -> WaCommandParser.helpText()
             is WaCommandAction.BroadcastSay -> cmd.text
             is WaCommandAction.AskAi -> {
-                generateAndSendAiReply(
-                    chat = chat,
-                    incomingBody = cmd.query,
-                    senderName = message.senderName,
-                    sourceChannel = message.sourceChannel,
-                    startedAt = startedAt
-                )
+                _state.update { it.copy(isGeneratingReply = true) }
+                try {
+                    val res = aiRouter.complete(
+                        settings = settings,
+                        complexity = TaskComplexity.SIMPLE,
+                        systemPrompt = settings.waBotPersona,
+                        messages = listOf(AiMessage("user", cmd.query)),
+                        tools = emptyList(),
+                        fastMode = true
+                    )
+                    val ans = WaAccessGuard.sanitizeHumanReply(res.getOrNull()?.text.orEmpty())
+                        .ifBlank { res.exceptionOrNull()?.message ?: "Gemini উত্তর পাওয়া যায়নি।" }
+                    sendReplyWithHumanSimulation(
+                        chat = chat,
+                        replyText = ans,
+                        sourceChannel = message.sourceChannel,
+                        domMessageId = message.domMessageId,
+                        isGroup = chat.isGroup,
+                        forceQuote = true,
+                        startedAt = startedAt,
+                        tag = "DOT_AI"
+                    )
+                } finally {
+                    _state.update { it.copy(isGeneratingReply = false) }
+                }
                 return
             }
             is WaCommandAction.RunComputerTask -> {
@@ -462,19 +1260,63 @@ class WhatsAppBotEngine(
             }
         }
 
-        val sent = dispatchReply(chat.chatKey, chat.displayName, replyText, message.sourceChannel)
+        val sent = dispatchReply(chat.chatKey, chat.displayName, replyText, message.sourceChannel, message.domMessageId)
         val latency = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
         if (sent.isSuccess) {
             recordOutgoingBotMessage(chat, replyText, "COMMAND", latency)
             _state.update {
-                it.copy(
-                    commandsExecutedCount = it.commandsExecutedCount + 1,
-                    lastLatencyMs = latency
-                )
+                it.copy(commandsExecutedCount = it.commandsExecutedCount + 1, lastLatencyMs = latency)
             }
             appendEvent("COMMAND", chat.displayName, "${message.body.take(30)} -> OK", latency)
         } else {
             appendEvent("ERROR", chat.displayName, sent.exceptionOrNull()?.message ?: "Command reply failed", latency)
+        }
+    }
+
+    private suspend fun sendReplyWithHumanSimulation(
+        chat: WhatsAppChatEntity,
+        replyText: String,
+        sourceChannel: String,
+        domMessageId: String,
+        isGroup: Boolean,
+        forceQuote: Boolean?,
+        startedAt: Long,
+        tag: String
+    ) {
+        if (enableHumanTypingDelays) {
+            delay(WaAntiBanCalculator.humanReadingDelayMs())
+            if (sourceChannel == "WA_WEB") {
+                runCatching { webBridge.markChatRead(chat.displayName) }
+                runCatching { webBridge.setComposingPresence(chat.displayName, true) }
+            }
+            delay(WaAntiBanCalculator.humanTypingDelayMs(replyText.length))
+        }
+
+        val shouldQuote = forceQuote ?: (!isGroup && WaAntiBanCalculator.shouldQuoteInDm())
+        val quoteId = if (shouldQuote) domMessageId else ""
+
+        val sendRes = try {
+            dispatchReply(chat.chatKey, chat.displayName, replyText, sourceChannel, quoteId)
+        } finally {
+            if (enableHumanTypingDelays && sourceChannel == "WA_WEB") {
+                runCatching { webBridge.setComposingPresence(chat.displayName, false) }
+            }
+        }
+
+        val latency = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+        if (sendRes.isSuccess) {
+            val countNow = dailyReplyCounter.incrementAndGet()
+            recordOutgoingBotMessage(chat, replyText, "AI_REPLY", latency)
+            _state.update {
+                it.copy(
+                    repliesSentCount = it.repliesSentCount + 1,
+                    dailyRepliesSent = countNow,
+                    lastLatencyMs = latency
+                )
+            }
+            appendEvent(tag, chat.displayName, replyText.take(90), latency)
+        } else {
+            appendEvent("ERROR", chat.displayName, sendRes.exceptionOrNull()?.message ?: "Send failed", latency)
         }
     }
 
@@ -488,7 +1330,7 @@ class WhatsAppBotEngine(
         val latency = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
         val statusMsg = if (delRes.isSuccess) reason else "$reason (⚠️ সতর্কবার্তা)"
 
-        dispatchReply(chat.chatKey, chat.displayName, statusMsg, message.sourceChannel)
+        dispatchReply(chat.chatKey, chat.displayName, statusMsg, message.sourceChannel, message.domMessageId)
         repository.insertWhatsAppMessage(
             WhatsAppMessageEntity(
                 chatKey = chat.chatKey,
@@ -503,130 +1345,8 @@ class WhatsAppBotEngine(
                 latencyMs = latency
             )
         )
-        _state.update {
-            it.copy(
-                moderatedCount = it.moderatedCount + 1,
-                lastLatencyMs = latency
-            )
-        }
+        _state.update { it.copy(moderatedCount = it.moderatedCount + 1, lastLatencyMs = latency) }
         appendEvent("MODERATION", chat.displayName, statusMsg, latency)
-    }
-
-    private suspend fun generateAndSendAiReply(
-        chat: WhatsAppChatEntity,
-        incomingBody: String,
-        senderName: String,
-        sourceChannel: String,
-        startedAt: Long
-    ) {
-        _state.update { it.copy(isGeneratingReply = true) }
-        try {
-            val settings = settingsStore.settings.first()
-            if (settings.miniAiEnabled && miniAiBrain != null && chat.customTopicPrompt.isBlank()) {
-                val miniHit = miniAiBrain.inferReply(
-                    query = incomingBody,
-                    minConfidence = (settings.miniAiTokenSaverConfidence + 0.04f).coerceAtMost(0.90f),
-                    channel = "WHATSAPP"
-                )
-                if (miniHit != null) {
-                    val sendRes = dispatchReply(chat.chatKey, chat.displayName, miniHit.reply, sourceChannel)
-                    val latency = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
-                    if (sendRes.isSuccess) {
-                        recordOutgoingBotMessage(chat, miniHit.reply, "AI_REPLY", latency)
-                        _state.update {
-                            it.copy(
-                                repliesSentCount = it.repliesSentCount + 1,
-                                lastLatencyMs = latency
-                            )
-                        }
-                        appendEvent(
-                            "AI_REPLY",
-                            chat.displayName,
-                            "Mini AI (0 Tokens): ${miniHit.reply.take(90)}",
-                            latency
-                        )
-                    } else {
-                        appendEvent("ERROR", chat.displayName, sendRes.exceptionOrNull()?.message ?: "Send failed", latency)
-                    }
-                    return
-                }
-            }
-
-            val recentHistory = repository.getRecentWhatsAppMessages(chat.chatKey, limit = 14)
-            val agentMemories = repository.getMemorySnapshot().take(5)
-
-            val systemPrompt = buildString {
-                appendLine(settings.waBotPersona)
-                appendLine("Chat: ${chat.displayName} (${if (chat.isGroup) "Group" else "Private 1-on-1"})")
-                if (chat.customTopicPrompt.isNotBlank()) {
-                    appendLine("Special instructions for this chat: ${chat.customTopicPrompt}")
-                }
-                if (agentMemories.isNotEmpty()) {
-                    appendLine("Owner Context:")
-                    agentMemories.forEach { m -> appendLine("- ${m.memoryKey}: ${m.content}") }
-                }
-                appendLine("Conversation Style Guidelines:")
-                appendLine("- Sound completely natural, warm, and human (like a real person texting on WhatsApp).")
-                appendLine("- Match the exact language and tone of the sender (natural Bangla, Banglish, or English).")
-                appendLine("- Do NOT use robotic templates, numbered lists for casual greetings, or 'As an AI...' disclaimers.")
-                appendLine("- Give ONE direct, helpful reply (usually 1-3 short sentences). Output only the message text.")
-            }
-
-            val conversation = mutableListOf<AiMessage>()
-            recentHistory.dropLast(1).forEach { msg ->
-                if (msg.messageType == "MODERATION" || msg.messageType == "COMMAND") return@forEach
-                conversation.add(
-                    AiMessage(
-                        role = if (msg.isFromMe) "assistant" else "user",
-                        content = if (msg.isFromMe) msg.body else if (chat.isGroup) "${msg.senderName}: ${msg.body}" else msg.body
-                    )
-                )
-            }
-            conversation.add(
-                AiMessage(
-                    role = "user",
-                    content = if (chat.isGroup) "$senderName: $incomingBody" else incomingBody
-                )
-            )
-
-            val aiResult = aiRouter.complete(
-                settings = settings,
-                complexity = TaskComplexity.SIMPLE,
-                systemPrompt = systemPrompt,
-                messages = conversation,
-                tools = emptyList(),
-                fastMode = true
-            )
-
-            val rawReply = aiResult.getOrNull()?.text.orEmpty()
-            val replyText = WaAccessGuard.sanitizeHumanReply(rawReply)
-            if (replyText.isBlank()) {
-                val err = aiResult.exceptionOrNull()?.message ?: "AI returned empty reply"
-                appendEvent("ERROR", chat.displayName, err, System.currentTimeMillis() - startedAt)
-                return
-            }
-
-            if (settings.miniAiEnabled) {
-                miniAiBrain?.learnFromCloudTurn(incomingBody, replyText, channel = "WHATSAPP")
-            }
-
-            val sendRes = dispatchReply(chat.chatKey, chat.displayName, replyText, sourceChannel)
-            val latency = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
-            if (sendRes.isSuccess) {
-                recordOutgoingBotMessage(chat, replyText, "AI_REPLY", latency)
-                _state.update {
-                    it.copy(
-                        repliesSentCount = it.repliesSentCount + 1,
-                        lastLatencyMs = latency
-                    )
-                }
-                appendEvent("AI_REPLY", chat.displayName, "$senderName: ${replyText.take(90)}", latency)
-            } else {
-                appendEvent("ERROR", chat.displayName, sendRes.exceptionOrNull()?.message ?: "Send failed", latency)
-            }
-        } finally {
-            _state.update { it.copy(isGeneratingReply = false) }
-        }
     }
 
     suspend fun sendManualOrAiMessage(
@@ -661,13 +1381,11 @@ class WhatsAppBotEngine(
 
         if (finalBody.isBlank()) return Result.failure(IllegalStateException("Message body cannot be empty"))
 
-        val sendRes = dispatchReply(chat.chatKey, cleanName, finalBody, preferredChannel = "WA_WEB")
+        val sendRes = dispatchReply(chat.chatKey, cleanName, finalBody, preferredChannel = "WA_WEB", quoteId = "")
         val latency = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
         if (sendRes.isSuccess) {
             recordOutgoingBotMessage(chat, finalBody, if (composeWithAi) "AI_REPLY" else "SENT", latency)
-            _state.update {
-                it.copy(repliesSentCount = it.repliesSentCount + 1, lastLatencyMs = latency)
-            }
+            _state.update { it.copy(repliesSentCount = it.repliesSentCount + 1, lastLatencyMs = latency) }
             appendEvent("SENT", cleanName, finalBody.take(100), latency)
             return Result.success("Sent to $cleanName (${latency}ms): $finalBody")
         }
@@ -675,14 +1393,36 @@ class WhatsAppBotEngine(
     }
 
     /**
-     * Executes a scheduled WhatsApp message/campaign item on its scheduled date & time.
+     * Anti-Ban Bulk/Outreach Queue: 45s-90s random delay between recipients, 20/day daily cap.
      */
+    suspend fun enqueueBulkOutreach(
+        targets: List<String>,
+        messageTemplate: String,
+        composeWithAi: Boolean
+    ): Result<Int> = bulkQueueMutex.withLock {
+        ensureDhakaDailyReset()
+        var sentCount = 0
+        for ((idx, target) in targets.withIndex()) {
+            if (dailyBulkCounter.get() >= WaAntiBanCalculator.DEFAULT_BULK_DAILY_LIMIT) {
+                appendEvent("LIMIT", target, "Bulk daily safety cap (20/day) reached.", 1L)
+                break
+            }
+            if (idx > 0 && enableHumanTypingDelays) {
+                delay(WaAntiBanCalculator.randomBulkDelayMs())
+            }
+            val res = sendManualOrAiMessage(target, isGroup = false, messageTemplate, composeWithAi)
+            if (res.isSuccess) {
+                dailyBulkCounter.incrementAndGet()
+                sentCount++
+            }
+        }
+        Result.success(sentCount)
+    }
+
     suspend fun executeScheduledDispatch(scheduleId: Long): Result<String> {
         val item = repository.getWhatsAppScheduleById(scheduleId)
             ?: return Result.failure(IllegalStateException("Schedule #$scheduleId not found"))
-        if (item.status != "PENDING") {
-            return Result.success("Skipped (#$scheduleId status=${item.status})")
-        }
+        if (item.status != "PENDING") return Result.success("Skipped (#$scheduleId status=${item.status})")
 
         val resolvedPrompt = item.messageTemplate
             .replace("{day}", item.dayIndex.toString())
@@ -696,16 +1436,12 @@ class WhatsAppBotEngine(
         )
         res.fold(
             onSuccess = { summary ->
-                repository.updateWhatsAppSchedule(
-                    item.copy(status = "SENT", lastResult = summary.take(180))
-                )
+                repository.updateWhatsAppSchedule(item.copy(status = "SENT", lastResult = summary.take(180)))
                 _state.update { it.copy(scheduledSentCount = it.scheduledSentCount + 1) }
                 appendEvent("SCHEDULED", item.targetDisplay, "Day ${item.dayIndex}/${item.totalDays}: ${summary.take(80)}", 0L)
             },
             onFailure = { err ->
-                repository.updateWhatsAppSchedule(
-                    item.copy(status = "FAILED", lastResult = (err.message ?: "Dispatch failed").take(180))
-                )
+                repository.updateWhatsAppSchedule(item.copy(status = "FAILED", lastResult = (err.message ?: "Dispatch failed").take(180)))
                 appendEvent("ERROR", item.targetDisplay, "Schedule #${item.id} failed: ${err.message}", 0L)
             }
         )
@@ -729,7 +1465,11 @@ class WhatsAppBotEngine(
         antiSticker: Boolean? = null,
         antiForward: Boolean? = null,
         commandsEnabled: Boolean? = null,
-        customTopicPrompt: String? = null
+        customTopicPrompt: String? = null,
+        contactPolicy: String? = null,
+        groupAiMode: String? = null,
+        groupTargetConfigJson: String? = null,
+        clearTakeover: Boolean = false
     ): WhatsAppChatEntity {
         val settings = settingsStore.settings.first()
         val base = ensureChatRecord(chatName, isGroup, "", settings)
@@ -739,10 +1479,29 @@ class WhatsAppBotEngine(
             antiStickerEnabled = antiSticker ?: base.antiStickerEnabled,
             antiForwardEnabled = antiForward ?: base.antiForwardEnabled,
             commandsEnabled = commandsEnabled ?: base.commandsEnabled,
-            customTopicPrompt = customTopicPrompt ?: base.customTopicPrompt
+            customTopicPrompt = customTopicPrompt ?: base.customTopicPrompt,
+            contactPolicy = contactPolicy ?: base.contactPolicy,
+            groupAiMode = groupAiMode ?: base.groupAiMode,
+            groupTargetConfigJson = groupTargetConfigJson ?: base.groupTargetConfigJson,
+            takeoverPausedUntil = if (clearTakeover) 0L else base.takeoverPausedUntil
         )
         repository.upsertWhatsAppChat(updated)
+        refreshRuntimeCounters(settings)
         return updated
+    }
+
+    suspend fun clearAllTakeovers(): Int {
+        val settings = settingsStore.settings.first()
+        val all = repository.getAllWhatsAppChatsSnapshot()
+        var count = 0
+        for (c in all) {
+            if (c.takeoverPausedUntil > 0L) {
+                repository.upsertWhatsAppChat(c.copy(takeoverPausedUntil = 0L))
+                count++
+            }
+        }
+        refreshRuntimeCounters(settings)
+        return count
     }
 
     fun observeMessagesForChat(chatKey: String): Flow<List<WhatsAppMessageEntity>> =
@@ -752,16 +1511,17 @@ class WhatsAppBotEngine(
         chatKey: String,
         chatName: String,
         replyText: String,
-        preferredChannel: String
+        preferredChannel: String,
+        quoteId: String = ""
     ): Result<String> = dispatchMutex.withLock {
         val now = System.currentTimeMillis()
         val normChat = WaAccessGuard.normalizeChatNameForDedup(chatName)
         val normBody = WaAccessGuard.normalizeTextForDedup(replyText)
         recentBotOutgoingFingerprints["$normChat::$normBody"] = now
         recentBotOutgoingFingerprints["body::$normBody"] = now
+        recentSelfBotTextCache[normBody] = now
+        if (quoteId.isNotBlank()) trackSentMessageId(quoteId)
 
-        // When triggered from a live Android notification in background, try Notification Quick-Reply first
-        // (instant <50ms and works even when screen is off or WebView JS is paused by OEM battery saver).
         if (preferredChannel == "NOTIFICATION" &&
             WhatsAppNotificationService.sendQuickReply(context, chatKey, chatName, replyText)
         ) {
@@ -769,7 +1529,7 @@ class WhatsAppBotEngine(
         }
 
         if (webBridge.linkStatus.value == WaLinkStatus.LINKED) {
-            val webRes = webBridge.sendMessageToChat(chatName, replyText)
+            val webRes = webBridge.sendMessageToChat(chatName, replyText, quoteDomMessageId = quoteId)
             if (webRes.isSuccess) return@withLock webRes
         }
 
@@ -781,6 +1541,84 @@ class WhatsAppBotEngine(
             Result.failure(IllegalStateException("Link WhatsApp Web OR enable Notification Access for quick-reply."))
         } else {
             Result.failure(IllegalStateException("WhatsApp Web not linked yet and no active quick-reply notification for '$chatName'."))
+        }
+    }
+
+    private fun trackSentMessageId(id: String) {
+        if (id.isBlank()) return
+        synchronized(botSentMessageIds) {
+            botSentMessageIds.add(id)
+            if (botSentMessageIds.size > 500) {
+                val it = botSentMessageIds.iterator()
+                if (it.hasNext()) {
+                    it.next()
+                    it.remove()
+                }
+            }
+        }
+    }
+
+    private suspend fun saveOwnerNote(chatName: String, summary: String, urgency: String, settings: AppSettings) {
+        val current = WaOwnerNote.parseList(settings.waOwnerNotesJson).toMutableList()
+        val newNote = WaOwnerNote(
+            id = com.example.runtime.MonotonicIdGenerator.nextId(),
+            chatName = chatName,
+            summary = summary.take(180),
+            urgency = urgency
+        )
+        current.add(0, newNote)
+        settingsStore.updateWhatsAppBotConfig(ownerNotesJson = WaOwnerNote.serializeList(current))
+        _state.update { it.copy(unreadNotesCount = current.count { n -> !n.read }) }
+    }
+
+    private suspend fun refreshRuntimeCounters(settings: AppSettings) {
+        val now = System.currentTimeMillis()
+        val takeovers = runCatching {
+            repository.getAllWhatsAppChatsSnapshot().count { WaAntiBanCalculator.isTakeoverPaused(it.takeoverPausedUntil, now) }
+        }.getOrDefault(0)
+        val unreadNotes = WaOwnerNote.parseList(settings.waOwnerNotesJson).count { !it.read }
+        _state.update {
+            it.copy(
+                dailyRepliesSent = dailyReplyCounter.get(),
+                dailyReplyLimit = settings.waDailyReplyLimit,
+                unreadNotesCount = unreadNotes,
+                activeTakeoverCount = takeovers,
+                activeTone = settings.waTone,
+                groupAiEnabled = settings.waGroupAiEnabled,
+                aiBrainEnabled = settings.waAiBrainEnabled
+            )
+        }
+    }
+
+    private suspend fun seedContextLinesIfFresh(
+        chatKey: String,
+        message: WaIncomingMessage,
+        bodyClean: String,
+        startedAt: Long
+    ) {
+        if (message.recentContextLines.isEmpty() || message.isFromMe) return
+        val existingCount = repository.getRecentWhatsAppMessages(chatKey, limit = 3).size
+        if (existingCount <= 1) {
+            message.recentContextLines.dropLast(1).takeLast(6).forEach { line ->
+                val isMe = line.startsWith("Me:", ignoreCase = true)
+                val sender = if (isMe) "Me" else line.substringBefore(":").trim().ifBlank { message.senderName }
+                val content = line.substringAfter(":", line).trim()
+                if (content.isNotBlank() && content != bodyClean) {
+                    repository.insertWhatsAppMessage(
+                        WhatsAppMessageEntity(
+                            chatKey = chatKey,
+                            chatName = message.chatName,
+                            senderName = sender,
+                            isFromMe = isMe,
+                            isGroup = message.isGroup,
+                            body = content,
+                            messageType = "TEXT",
+                            sourceChannel = message.sourceChannel,
+                            timestamp = startedAt - 1000L
+                        )
+                    )
+                }
+            }
         }
     }
 
@@ -818,7 +1656,8 @@ class WhatsAppBotEngine(
                 antiForwardEnabled = if (whitelistOnly) false else isGroup && settings.waGlobalAntiForward,
                 commandsEnabled = !settings.waOwnerOnlyCommands,
                 lastMessagePreview = preview.take(100),
-                lastMessageAt = System.currentTimeMillis()
+                lastMessageAt = System.currentTimeMillis(),
+                groupAiMode = settings.waGroupAiMode
             )
         } else {
             existing.copy(
@@ -875,6 +1714,12 @@ class WhatsAppBotEngine(
         }
         if (recentBotOutgoingFingerprints.size > 150) {
             recentBotOutgoingFingerprints.entries.removeIf { now - it.value > 65_000L }
+        }
+        if (recentSelfBotTextCache.size > 150) {
+            recentSelfBotTextCache.entries.removeIf { now - it.value > 30_000L }
+        }
+        if (processedSelfMsgIds.size > 250) {
+            processedSelfMsgIds.entries.removeIf { now - it.value > 10 * 60_000L }
         }
     }
 }

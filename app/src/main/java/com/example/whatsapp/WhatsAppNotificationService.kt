@@ -75,12 +75,9 @@ class WhatsAppNotificationService : NotificationListenerService() {
             if (shouldIgnoreSystemOrSummaryNotification(title, text)) return
 
             val latestPersonName = latestMsg?.person?.name?.toString()?.trim().orEmpty()
-            if (latestPersonName.isNotBlank() &&
+            val isFromMeNotif = latestPersonName.isNotBlank() &&
                 (latestPersonName.equals("You", ignoreCase = true) ||
                     (selfName.isNotBlank() && latestPersonName.equals(selfName, ignoreCase = true)))
-            ) {
-                if (WaCommandParser.parse(text) == null) return
-            }
 
             val isGroup = convTitle.isNotBlank() || title.contains(": ")
             val chatName = when {
@@ -102,7 +99,6 @@ class WhatsAppNotificationService : NotificationListenerService() {
 
             val contextLines = extractMessagingStyleLines(style)
             val replyAction = findReplyAction(notif)
-            val chatKey = WaChatKeyHelper.normalize(chatName, isGroup)
             if (replyAction != null) {
                 WaChatKeyHelper.lookupKeys(chatName, isGroup).forEach { key ->
                     quickReplyHandles[key] = replyAction
@@ -115,6 +111,15 @@ class WhatsAppNotificationService : NotificationListenerService() {
             val bodyLower = text.lowercase()
             val isSticker = WaModerationDetector.looksLikeStickerText(bodyLower) ||
                 (bodyLower.contains("sticker") && bodyLower.length <= 24)
+            val mediaType = when {
+                isSticker -> "STICKER"
+                bodyLower.startsWith("📷") || bodyLower == "photo" || bodyLower == "[photo]" -> "IMAGE"
+                bodyLower.startsWith("🎥") || bodyLower.startsWith("📹") || bodyLower == "video" || bodyLower == "[video]" -> "VIDEO"
+                bodyLower.startsWith("🎵") || bodyLower.startsWith("🎤") || bodyLower.contains("voice message") -> "AUDIO"
+                else -> "NONE"
+            }
+            val mentionedYou = bodyLower.contains("mentioned you") ||
+                (selfName.isNotBlank() && bodyLower.contains("@${selfName.lowercase()}"))
 
             val incoming = WaIncomingMessage(
                 chatName = chatName,
@@ -124,10 +129,12 @@ class WhatsAppNotificationService : NotificationListenerService() {
                 hasLink = WaModerationDetector.containsLink(text),
                 isSticker = isSticker,
                 isForwarded = bodyLower.contains("forwarded"),
-                isFromMe = false,
+                isFromMe = isFromMeNotif,
                 senderPhoneHint = phoneHint,
                 sourceChannel = "NOTIFICATION",
-                recentContextLines = contextLines
+                recentContextLines = contextLines,
+                isMentioningMe = mentionedYou,
+                mediaType = mediaType
             )
 
             val app = application as? PersonalAiApplication ?: return
