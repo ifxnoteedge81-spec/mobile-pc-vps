@@ -1,18 +1,18 @@
 {
   "appName": "Personal AI Computer",
-  "version": "main-10",
-  "versionCode": 9584650,
+  "version": "main-11",
+  "versionCode": 9594763,
   "buildType": "debug-build",
-  "releaseDate": "2026-11-28T06:13:59Z",
+  "releaseDate": "2026-11-29T10:19:12Z",
   "apkFile": "downloads/personal-ai-computer.apk",
   "releaseDownloadUrl": "https://github.com/ifxnoteedge81-spec/mobile-pc-vps/releases/download/latest/personal-ai-computer.apk",
   "repo": "ifxnoteedge81-spec/mobile-pc-vps",
-  "sizeBytes": 22451958,
-  "sha256": "57b6d3b81c5d7cc95c335666bc95d14a7fdcd83708b0a7b3b760d4a322903a95",
+  "sizeBytes": 22451962,
+  "sha256": "954218947729bbdeb8efd73ef80a7b4da70174f817a0f9a16f2c72c5e9c63dbf",
   "minAndroid": "Android 7.0 (API 24)",
   "changelog": [
-    "Seamless In-Place Updates (No Uninstall Required) & Data Migration Guard",
-    "Zero-Second Multi-Bot Fast Engine, Auto-Popup Reflex & Multi-Media Targeting",
-    "100% Free-Tier Gemini 5-Key Pool + OpenRouter Auto-Recovery & GitHub Releases Distribution"
+    "WhatsApp Bot Fix: Instant Auto-Reply for Both Contacts & Unsaved Numbers via WA Web + Notification Quick-Reply",
+    "Crash-Free 24/7 Background Survival: WebView Renderer Recovery & Safe Background Accessibility Handling",
+    "Monotonic In-Place Upgrade Versioning (main-9 -> main-10+ without uninstall or data loss)"
   ]
 }
