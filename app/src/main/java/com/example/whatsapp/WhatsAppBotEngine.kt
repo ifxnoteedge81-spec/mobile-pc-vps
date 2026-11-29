@@ -132,33 +132,44 @@ class WhatsAppBotEngine(
         }
     }
 
+    private val lastFilteredNoticeByChat = ConcurrentHashMap<String, Long>()
+
     override fun onUnreadChatDetected(chatName: String, isGroup: Boolean) {
         scope.launch(Dispatchers.IO) {
             runCatching {
                 val settings = settingsStore.settings.first()
                 if (!settings.waBotEnabled) return@runCatching
                 val chatKey = WaChatKeyHelper.normalize(chatName, isGroup)
-                val chat = repository.getWhatsAppChatByKey(chatKey)
+                val chat = findMatchingChatRecord(chatName, isGroup)
                 val isOwnerChat = !isGroup && WaAccessGuard.phoneMatches(
                     chatName,
                     settings.waOwnerPhone.ifBlank { webBridge.detectedOwnerPhone.value }
                 )
-                val wantsHandling = if (settings.waWhitelistOnlyMode) {
-                    isOwnerChat || (chat != null && (chat.autoReplyEnabled || chat.antiLinkEnabled || chat.antiStickerEnabled || chat.antiForwardEnabled))
+                val autoReplyAllowed = WaReplyPolicy.shouldAutoReply(
+                    whitelistOnlyMode = settings.waWhitelistOnlyMode,
+                    chatAutoReplyEnabled = chat?.autoReplyEnabled ?: false,
+                    isGroup = isGroup,
+                    defaultAutoReplyDm = settings.waDefaultAutoReplyDm,
+                    defaultAutoReplyGroup = settings.waDefaultAutoReplyGroup
+                )
+                val moderationActive = if (settings.waWhitelistOnlyMode) {
+                    chat != null && (chat.antiLinkEnabled || chat.antiStickerEnabled || chat.antiForwardEnabled)
                 } else {
-                    chat?.let {
-                        it.autoReplyEnabled || it.antiLinkEnabled || it.antiStickerEnabled
-                    } ?: (if (isGroup) settings.waDefaultAutoReplyGroup || settings.waGlobalAntiLink || settings.waGlobalAntiSticker else settings.waDefaultAutoReplyDm)
+                    (chat?.antiLinkEnabled ?: false) ||
+                        (chat?.antiStickerEnabled ?: false) ||
+                        (chat?.antiForwardEnabled ?: false) ||
+                        (isGroup && (settings.waGlobalAntiLink || settings.waGlobalAntiSticker || settings.waGlobalAntiForward))
                 }
+                val wantsHandling = isOwnerChat || autoReplyAllowed || moderationActive
                 if (!wantsHandling) return@runCatching
 
                 val now = System.currentTimeMillis()
                 val prev = lastUnreadScanByChat[chatKey] ?: 0L
-                if (now - prev < 5_000L) return@runCatching
+                if (now - prev < 4_000L) return@runCatching
                 lastUnreadScanByChat[chatKey] = now
 
                 if (!webBridge.activeChatName.value.equals(chatName, ignoreCase = true)) {
-                    webBridge.openChatAndReadMessages(chatName)
+                    webBridge.openChatAndReadMessages(chatName, emitUnreadOnOpen = true)
                 }
             }
         }
@@ -339,13 +350,31 @@ class WhatsAppBotEngine(
                 return
             }
 
-            // 5. STRICT WHITELIST AUTO-REPLY GATE (Never reply to unselected/unknown numbers!)
-            val shouldAutoReply = if (settings.waWhitelistOnlyMode) {
-                chat.autoReplyEnabled
-            } else {
-                chat.autoReplyEnabled
+            // 5. AUTO-REPLY POLICY GATE (Whitelist-Only OR Global DM/Group Default)
+            val matchedPhoneAutoReply = if (!chat.isGroup && !chat.autoReplyEnabled) {
+                findMatchingChatRecord(message.chatName, isGroup = false)?.autoReplyEnabled ?: false
+            } else false
+            val shouldAutoReply = WaReplyPolicy.shouldAutoReply(
+                whitelistOnlyMode = settings.waWhitelistOnlyMode,
+                chatAutoReplyEnabled = chat.autoReplyEnabled,
+                isGroup = message.isGroup,
+                defaultAutoReplyDm = settings.waDefaultAutoReplyDm,
+                defaultAutoReplyGroup = settings.waDefaultAutoReplyGroup,
+                matchedPhoneAutoReplyEnabled = matchedPhoneAutoReply
+            )
+            if (!shouldAutoReply) {
+                val lastFilterAt = lastFilteredNoticeByChat[chat.chatKey] ?: 0L
+                if (startedAt - lastFilterAt > 30_000L) {
+                    lastFilteredNoticeByChat[chat.chatKey] = startedAt
+                    val reason = if (settings.waWhitelistOnlyMode) {
+                        "Whitelist-Only ON — '${chat.displayName}'-এ Auto-Reply অন করুন অথবা Open Auto-Reply চালু করুন।"
+                    } else {
+                        "DM/Group Default Auto-Reply OFF — এই চ্যাটে বা Global Rules-এ Auto-Reply অন করুন।"
+                    }
+                    appendEvent("FILTERED", chat.displayName, reason, (System.currentTimeMillis() - startedAt).coerceAtLeast(1L))
+                }
+                return
             }
-            if (!shouldAutoReply) return
 
             generateAndSendAiReply(
                 chat = chat,
@@ -731,14 +760,20 @@ class WhatsAppBotEngine(
         recentBotOutgoingFingerprints["$normChat::$normBody"] = now
         recentBotOutgoingFingerprints["body::$normBody"] = now
 
+        // When triggered from a live Android notification in background, try Notification Quick-Reply first
+        // (instant <50ms and works even when screen is off or WebView JS is paused by OEM battery saver).
+        if (preferredChannel == "NOTIFICATION" &&
+            WhatsAppNotificationService.sendQuickReply(context, chatKey, chatName, replyText)
+        ) {
+            return@withLock Result.success("Sent via Background Notification Quick-Reply")
+        }
+
         if (webBridge.linkStatus.value == WaLinkStatus.LINKED) {
             val webRes = webBridge.sendMessageToChat(chatName, replyText)
             if (webRes.isSuccess) return@withLock webRes
         }
 
-        if (!WaAccessGuard.looksLikePhoneTarget(chatName) &&
-            WhatsAppNotificationService.sendQuickReply(context, chatKey, chatName, replyText)
-        ) {
+        if (WhatsAppNotificationService.sendQuickReply(context, chatKey, chatName, replyText)) {
             return@withLock Result.success("Sent via Background Notification Quick-Reply")
         }
 
@@ -747,6 +782,18 @@ class WhatsAppBotEngine(
         } else {
             Result.failure(IllegalStateException("WhatsApp Web not linked yet and no active quick-reply notification for '$chatName'."))
         }
+    }
+
+    private suspend fun findMatchingChatRecord(chatName: String, isGroup: Boolean): WhatsAppChatEntity? {
+        for (key in WaChatKeyHelper.lookupKeys(chatName, isGroup)) {
+            val hit = repository.getWhatsAppChatByKey(key)
+            if (hit != null) return hit
+        }
+        if (!isGroup && WaAccessGuard.extractPhoneDigits(chatName).length >= 8) {
+            val all = repository.whatsAppChats.first()
+            return all.firstOrNull { !it.isGroup && WaAccessGuard.phoneMatches(it.displayName, chatName) }
+        }
+        return null
     }
 
     private suspend fun ensureChatRecord(
@@ -758,6 +805,7 @@ class WhatsAppBotEngine(
         val cleanName = WaChatKeyHelper.fallbackDisplayName(chatName)
         val chatKey = WaChatKeyHelper.normalize(cleanName, isGroup)
         val existing = repository.getWhatsAppChatByKey(chatKey)
+            ?: findMatchingChatRecord(cleanName, isGroup)
         val record = if (existing == null) {
             val whitelistOnly = settings.waWhitelistOnlyMode
             WhatsAppChatEntity(

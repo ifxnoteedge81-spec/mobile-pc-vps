@@ -16,13 +16,14 @@ android {
     applicationId = "com.aistudio.aicomputer.k9m4vx"
     minSdk = 24
     targetSdk = 36
+    val floorVersionCode = 9582640
     val fallbackEpochVersionCode = ((System.currentTimeMillis() / 1000L - 1700000000L) / 10L)
       .toInt()
-      .coerceAtLeast(100)
-    versionCode = (project.findProperty("ciVersionCode") as String?)?.toIntOrNull()?.coerceAtLeast(1)
+      .coerceAtLeast(floorVersionCode)
+    versionCode = (project.findProperty("ciVersionCode") as String?)?.toIntOrNull()?.coerceAtLeast(floorVersionCode)
       ?: fallbackEpochVersionCode
     versionName = (project.findProperty("ciVersionName") as String?)?.takeIf { it.isNotBlank() }
-      ?: "1.0.$fallbackEpochVersionCode"
+      ?: "1.0.main-10"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

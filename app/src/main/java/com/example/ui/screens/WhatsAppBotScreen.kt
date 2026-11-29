@@ -268,6 +268,55 @@ fun WhatsAppBotScreen(
                         label = if (hasAnyApiKey) activeModelLabel.take(30) else "Add API Key",
                         color = if (hasAnyApiKey) NeuralCyan else CoralAlert
                     )
+                    val activeReplyCount = chats.count { it.autoReplyEnabled }
+                    val openDmActive = !settings.waWhitelistOnlyMode && settings.waDefaultAutoReplyDm
+                    StatusBadge(
+                        label = when {
+                            openDmActive -> "Auto-Reply: All DMs ON"
+                            activeReplyCount > 0 -> "Whitelist: $activeReplyCount Active"
+                            else -> "Auto-Reply: 0 Selected!"
+                        },
+                        color = when {
+                            openDmActive || activeReplyCount > 0 -> EmeraldPulse
+                            else -> AmberWarning
+                        }
+                    )
+                }
+
+                val hasNoReplyTargets = settings.waBotEnabled &&
+                    ((settings.waWhitelistOnlyMode && chats.none { it.autoReplyEnabled }) ||
+                        (!settings.waWhitelistOnlyMode && !settings.waDefaultAutoReplyDm && !settings.waDefaultAutoReplyGroup && chats.none { it.autoReplyEnabled }))
+                if (hasNoReplyTargets) {
+                    Spacer(Modifier.height(10.dp))
+                    GlassOsCard(borderColor = AmberWarning.copy(alpha = 0.7f)) {
+                        Text(
+                            text = "অন্য নাম্বার থেকে মেসেজ এলে রিপ্লাই পাওয়ার জন্য নিচের বাটনে ট্যাপ করে 'All DMs Auto-Reply' চালু করুন অথবা নিচের লিস্ট থেকে নির্দিষ্ট কন্ট্যাক্ট/গ্রুপ সিলেক্ট করুন।",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Button(
+                            onClick = {
+                                onSaveGlobalRules(
+                                    true,
+                                    settings.waDefaultAutoReplyGroup,
+                                    settings.waGlobalAntiLink,
+                                    settings.waGlobalAntiSticker,
+                                    settings.waGlobalAntiForward,
+                                    personaDraft,
+                                    ownerPhoneDraft,
+                                    ownerNameDraft,
+                                    false,
+                                    settings.waOwnerOnlyCommands
+                                )
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("wa_enable_all_dm_autoreply_button")
+                        ) {
+                            Text("Enable Auto-Reply for All DMs (Keep Owner Lock ON)")
+                        }
+                    }
                 }
 
                 if (!hasAnyApiKey) {

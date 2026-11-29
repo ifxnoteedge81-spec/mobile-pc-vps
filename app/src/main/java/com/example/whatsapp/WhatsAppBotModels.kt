@@ -80,6 +80,24 @@ object WaChatKeyHelper {
     }
 
     fun fallbackDisplayName(raw: String): String = raw.trim().ifBlank { "WhatsApp Chat" }
+
+    fun lookupKeys(displayName: String, isGroup: Boolean): List<String> {
+        val keys = linkedSetOf<String>()
+        keys.add(normalize(displayName, isGroup))
+        if (!isGroup) {
+            val digits = WaAccessGuard.extractPhoneDigits(displayName)
+            if (digits.length in 7..15) {
+                keys.add("phone:${digits.takeLast(10)}")
+                WaAccessGuard.formatPhoneForWaUrl(displayName)?.let { e164 ->
+                    keys.add("dm::+$e164")
+                    keys.add("dm::$e164")
+                }
+            }
+        }
+        keys.add(displayName.trim().lowercase())
+        keys.add(WaAccessGuard.normalizeChatNameForDedup(displayName))
+        return keys.filter { it.isNotBlank() }
+    }
 }
 
 object WaModerationDetector {
@@ -162,6 +180,10 @@ object WaAccessGuard {
     }
 
     fun normalizeChatNameForDedup(chatName: String): String {
+        val digits = extractPhoneDigits(chatName)
+        if (looksLikePhoneTarget(chatName) && digits.length >= 8) {
+            return "phone_${digits.takeLast(10)}"
+        }
         val cleaned = invisibleChars.replace(chatName, "")
             .replace(Regex("\\s*\\(\\+?\\d[\\d\\s\\-]{6,}\\)\\s*$"), "")
             .replace(Regex("[^\\p{L}\\p{N}]"), "")
@@ -187,6 +209,21 @@ object WaAccessGuard {
             out = out.substring(1, out.length - 1).trim()
         }
         return out
+    }
+}
+
+object WaReplyPolicy {
+    fun shouldAutoReply(
+        whitelistOnlyMode: Boolean,
+        chatAutoReplyEnabled: Boolean,
+        isGroup: Boolean,
+        defaultAutoReplyDm: Boolean,
+        defaultAutoReplyGroup: Boolean,
+        matchedPhoneAutoReplyEnabled: Boolean = false
+    ): Boolean {
+        if (chatAutoReplyEnabled || matchedPhoneAutoReplyEnabled) return true
+        if (whitelistOnlyMode) return false
+        return if (isGroup) defaultAutoReplyGroup else defaultAutoReplyDm
     }
 }
 

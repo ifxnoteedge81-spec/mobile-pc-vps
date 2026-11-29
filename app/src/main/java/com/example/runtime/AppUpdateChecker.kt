@@ -91,22 +91,20 @@ class AppUpdateChecker(
         val installed = getInstalledIdentity()
         // 1. Primary: Check version.json published directly on GitHub Releases latest
         val versionJsonUrl = "https://github.com/$repoSlug/releases/latest/download/version.json"
-        val jsonResult = runCatching {
-            val req = Request.Builder()
-                .url(versionJsonUrl)
-                .addHeader("Accept", "application/json")
-                .get()
-                .build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                val raw = resp.body?.string().orEmpty()
-                auditLogger.log("github.com", "App Update Check", "200 OK", raw.length.toLong())
-                parseVersionJson(raw, installed.versionCode, installed.versionName, repoSlug)
-            }
-        }
+        val jsonResult = fetchVersionJson(versionJsonUrl, installed, repoSlug, "github.com", "App Update Check")
         if (jsonResult.isSuccess) return@withContext jsonResult
 
-        // 2. Fallback: GitHub Releases API (in case release only uploaded APK without version.json)
+        // 2. Secondary: Netlify mirror (mbvps.netlify.app/downloads/version.json)
+        val netlifyResult = fetchVersionJson(
+            "https://mbvps.netlify.app/downloads/version.json",
+            installed,
+            repoSlug,
+            "mbvps.netlify.app",
+            "App Update Mirror Check"
+        )
+        if (netlifyResult.isSuccess) return@withContext netlifyResult
+
+        // 3. Fallback: GitHub Releases API (in case release only uploaded APK without version.json)
         runCatching {
             val apiUrl = "https://api.github.com/repos/$repoSlug/releases/latest"
             val req = Request.Builder()
@@ -120,6 +118,26 @@ class AppUpdateChecker(
                 auditLogger.log("api.github.com", "Release Metadata Check", "200 OK", raw.length.toLong())
                 parseGithubReleaseApi(raw, installed.versionCode, installed.versionName, repoSlug)
             }
+        }
+    }
+
+    private fun fetchVersionJson(
+        url: String,
+        installed: InstalledAppIdentity,
+        repoSlug: String,
+        auditHost: String,
+        auditAction: String
+    ): Result<AppUpdateInfo> = runCatching {
+        val req = Request.Builder()
+            .url(url)
+            .addHeader("Accept", "application/json")
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+            val raw = resp.body?.string().orEmpty()
+            auditLogger.log(auditHost, auditAction, "200 OK", raw.length.toLong())
+            parseVersionJson(raw, installed.versionCode, installed.versionName, repoSlug)
         }
     }
 

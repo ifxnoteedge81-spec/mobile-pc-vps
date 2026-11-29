@@ -210,7 +210,91 @@ class ExampleRobolectricTest {
     )
     assert(main9Info.isUpdateAvailable)
     assertEquals(9571610L, main9Info.latestVersionCode)
+    val main10Info = com.example.runtime.AppUpdateChecker.parseVersionJson(
+      rawJson = """
+        {
+          "version": "main-10",
+          "versionCode": 9582640,
+          "releaseDownloadUrl": "https://github.com/ifxnoteedge81-spec/mobile-pc-vps/releases/latest/download/personal-ai-computer.apk",
+          "sha256": "def456",
+          "sizeBytes": 22500000,
+          "changelog": ["WhatsApp Bot auto-reply fix"]
+        }
+      """.trimIndent(),
+      installedVersionCode = 9582639L,
+      installedVersionName = "1.0.main-9"
+    )
+    assert(main10Info.isUpdateAvailable)
+    assertEquals(9582640L, main10Info.latestVersionCode)
     assertEquals(1, com.example.storage.AppDatabase.MIGRATION_1_2.startVersion)
     assertEquals(2, com.example.storage.AppDatabase.MIGRATION_1_2.endVersion)
+  }
+
+  @Test
+  fun `whatsappBotEngine processes unsaved phone DM when open auto-reply is enabled and stores chat record`() = kotlinx.coroutines.runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val db = androidx.room.Room.inMemoryDatabaseBuilder(
+      context,
+      com.example.storage.AppDatabase::class.java
+    ).allowMainThreadQueries().build()
+    try {
+      val repo = com.example.storage.AgentRepository(db)
+      val settingsStore = com.example.storage.SettingsDataStore(context)
+      settingsStore.updateWhatsAppBotConfig(
+        enabled = true,
+        defaultAutoReplyDm = true,
+        whitelistOnlyMode = false,
+        ownerPhone = "+8801700000000",
+        ownerOnlyCommands = true
+      )
+      val logger = com.example.security.NetworkAuditLogger()
+      val keyStore = com.example.security.SecureKeyStore(context)
+      val router = com.example.ai.AiModelRouter(
+        context,
+        keyStore,
+        com.example.ai.GeminiProvider(logger),
+        com.example.ai.OpenRouterProvider(logger),
+        repo
+      )
+      val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
+      val bridge = com.example.whatsapp.WhatsAppWebBridge(context, scope, logger)
+      val brain = com.example.ai.LocalMiniAiBrain(java.io.File(context.cacheDir, "wa_test_brain.json"))
+      val engine = com.example.whatsapp.WhatsAppBotEngine(context, scope, repo, settingsStore, router, bridge, brain)
+
+      // 1. Unauthorized phone cannot run owner command
+      engine.processIncomingMessage(
+        com.example.whatsapp.WaIncomingMessage(
+          chatName = "+880 1712-345678",
+          senderName = "+880 1712-345678",
+          isGroup = false,
+          body = ".cmd open chrome",
+          hasLink = false,
+          isSticker = false,
+          senderPhoneHint = "8801712345678",
+          sourceChannel = "NOTIFICATION"
+        )
+      )
+      assertEquals(1, engine.state.value.blockedUnauthorizedCount)
+
+      // 2. Normal DM from unsaved phone hits Mini AI reply path (does not silently drop)
+      engine.processIncomingMessage(
+        com.example.whatsapp.WaIncomingMessage(
+          chatName = "+880 1712-345678",
+          senderName = "+880 1712-345678",
+          isGroup = false,
+          body = "কেমন আছো",
+          hasLink = false,
+          isSticker = false,
+          senderPhoneHint = "8801712345678",
+          sourceChannel = "NOTIFICATION"
+        )
+      )
+      val storedChat = repo.getWhatsAppChatByKey("dm::+880 1712-345678")
+      assert(storedChat != null)
+      assert(storedChat!!.autoReplyEnabled)
+      assert(engine.state.value.recentEvents.none { it.kind == "FILTERED" })
+    } finally {
+      db.close()
+    }
   }
 }

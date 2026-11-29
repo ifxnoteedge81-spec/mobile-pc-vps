@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.net.Uri
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebView
@@ -257,6 +258,16 @@ fun BrowserScreen(
                                 isLoading = false,
                                 progress = 100
                             )
+                        }
+
+                        override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                            view?.let { dead ->
+                                browserController.detachWebView(dead)
+                                if (webViewInstance === dead) webViewInstance = null
+                                runCatching { dead.destroy() }
+                            }
+                            browserController.updateActiveTabMeta(isLoading = false)
+                            return true
                         }
                     }
                     webChromeClient = object : WebChromeClient() {

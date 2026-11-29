@@ -109,13 +109,21 @@ class AgentForegroundService : Service() {
         return START_STICKY
     }
 
+    override fun onTimeout(startId: Int) {
+        handleTimeoutCleanup()
+    }
+
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Mandatory on Android 15+ when 6-hour dataSync background budget expires:
         // stop cleanly within seconds and hand over to WorkManager watchdog to avoid OS crash.
+        handleTimeoutCleanup()
+    }
+
+    private fun handleTimeoutCleanup() {
         releaseWakeLock()
         _isRunning.value = false
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-        runCatching { AgentWorkScheduler(applicationContext).triggerImmediateKeepAliveSync(delaySeconds = 3L) }
+        runCatching { AgentWorkScheduler(applicationContext).triggerImmediateKeepAliveSync(delaySeconds = 5L) }
         runCatching { stopSelf() }
     }
 

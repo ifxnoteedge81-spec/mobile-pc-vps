@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebView
@@ -1382,6 +1383,16 @@ private fun LiveScreenAgentPanel(
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     flushWebViewCookies()
                                     browserController.updateActiveTabMeta(title = view?.title, url = url, isLoading = false, progress = 100)
+                                }
+
+                                override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                                    view?.let { dead ->
+                                        browserController.detachWebView(dead)
+                                        if (webViewInstance === dead) webViewInstance = null
+                                        runCatching { dead.destroy() }
+                                    }
+                                    browserController.updateActiveTabMeta(isLoading = false)
+                                    return true
                                 }
                             }
                             webChromeClient = object : WebChromeClient() {

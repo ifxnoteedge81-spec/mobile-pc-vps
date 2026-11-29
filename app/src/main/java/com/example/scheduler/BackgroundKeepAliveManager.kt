@@ -69,15 +69,17 @@ class KeepAliveWatchdogWorker(
             hasPendingWork = pendingWa.isNotEmpty() || hasEnabledRules
         )
 
-        if (shouldRun) {
-            val statusLabel = when {
-                waEnabled -> "24/7 Active • WhatsApp AI Bot & Virtual Hands Ready"
-                voiceEnabled -> "24/7 Active • Voice Guard & Automation Ready"
-                else -> "24/7 Background Engine Active • Ready for Tasks"
+        if (shouldRun && !AgentForegroundService.isRunning.value) {
+            val canStartFgsFromBackground = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S ||
+                AgentForegroundService.isIgnoringBatteryOptimizations(applicationContext)
+            if (canStartFgsFromBackground) {
+                val statusLabel = when {
+                    waEnabled -> "24/7 Active • WhatsApp AI Bot & Virtual Hands Ready"
+                    voiceEnabled -> "24/7 Active • Voice Guard & Automation Ready"
+                    else -> "24/7 Background Engine Active • Ready for Tasks"
+                }
+                AgentForegroundService.startOrRefresh(applicationContext, statusLabel)
             }
-            // Safe best-effort start: Android 14+ may deny background dataSync FGS start after timeout;
-            // WorkManager itself continues keeping WhatsApp schedules & listener rebind alive without crashing.
-            AgentForegroundService.startOrRefresh(applicationContext, statusLabel)
         }
 
         val notifGranted = WhatsAppNotificationService.isPermissionEnabled(applicationContext)

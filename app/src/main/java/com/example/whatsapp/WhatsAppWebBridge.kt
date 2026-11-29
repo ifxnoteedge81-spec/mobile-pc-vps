@@ -5,6 +5,7 @@ import android.content.Context
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -127,6 +128,20 @@ class WhatsAppWebBridge(
                     observerBootstrapped = false
                     injectObserverScript(view)
                     auditLogger.log("web.whatsapp.com", "WA Web Page Loaded", "Ready", 0L)
+                }
+
+                override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                    observerBootstrapped = false
+                    if (view != null && view === webView) {
+                        val parent = view.parent as? ViewGroup
+                        parent?.removeView(view)
+                        runCatching { view.destroy() }
+                        webView = null
+                    }
+                    _linkStatus.value = WaLinkStatus.LOADING
+                    _statusDetail.value = "WhatsApp Web background renderer recycled by Android — recovering safely..."
+                    auditLogger.log("web.whatsapp.com", "WA Web Renderer Recycled", "Recovered without crash", 0L)
+                    return true
                 }
             }
         }
@@ -295,23 +310,46 @@ class WhatsAppWebBridge(
         Result.success(count)
     }
 
-    suspend fun openChatAndReadMessages(chatName: String): Result<List<String>> = withContext(Dispatchers.Main) {
+    suspend fun openChatAndReadMessages(
+        chatName: String,
+        emitUnreadOnOpen: Boolean = false
+    ): Result<List<String>> = withContext(Dispatchers.Main) {
         val wv = webView ?: return@withContext Result.failure(IllegalStateException("WhatsApp Web not initialized"))
         if (_linkStatus.value != WaLinkStatus.LINKED) {
             return@withContext Result.failure(IllegalStateException("WhatsApp Web is not linked yet."))
+        }
+
+        if (emitUnreadOnOpen) {
+            val chatEsc = JSONObject.quote(chatName.trim())
+            val digitsEsc = JSONObject.quote(WaAccessGuard.extractPhoneDigits(chatName).takeLast(10))
+            evalJs(
+                wv,
+                """
+                (function() {
+                    window.__waPendingUnreadChats = window.__waPendingUnreadChats || {};
+                    window.__waPendingUnreadChats[$chatEsc.toLowerCase()] = Date.now();
+                    if ($digitsEsc && $digitsEsc.length >= 7) {
+                        window.__waPendingUnreadChats[$digitsEsc] = Date.now();
+                    }
+                })();
+                """.trimIndent()
+            )
         }
 
         val opened = openChatInternal(wv, chatName)
         if (!opened) {
             return@withContext Result.failure(IllegalStateException("Chat '$chatName' not found in WhatsApp Web."))
         }
-        delay(260)
+        delay(320)
+        if (emitUnreadOnOpen) {
+            evalJs(wv, "window.__waScanActiveNow && window.__waScanActiveNow();")
+        }
         val lines = readActiveMessagesInternal(wv)
         Result.success(lines)
     }
 
     suspend fun sendMessageToChat(chatName: String, message: String): Result<String> = withContext(Dispatchers.Main) {
-        val wv = webView ?: return@withContext Result.failure(IllegalStateException("WhatsApp Web is not linked yet."))
+        val wv = webView ?: return@withContext Result.failure(IllegalStateException("WhatsApp Web not linked yet."))
         if (_linkStatus.value != WaLinkStatus.LINKED) {
             return@withContext Result.failure(IllegalStateException("WhatsApp Web is not linked yet."))
         }
@@ -324,13 +362,13 @@ class WhatsAppWebBridge(
             if (!opened) {
                 return@withContext Result.failure(IllegalStateException("Could not open chat '$chatName' in WhatsApp Web."))
             }
-            delay(320)
+            delay(340)
         }
 
         val msgEsc = JSONObject.quote(message)
-        val sendJs = """
+        val typeJs = """
             (function() {
-                const box = document.querySelector('#main footer [contenteditable="true"], [data-testid="conversation-compose-box-input"]');
+                const box = document.querySelector('#main footer [contenteditable="true"][data-tab], #main footer [contenteditable="true"], [data-testid="conversation-compose-box-input"], div[aria-placeholder*="Type a message" i][contenteditable="true"]');
                 if (!box) return JSON.stringify({ok:false, err:'Compose box not found'});
                 box.focus();
                 try {
@@ -339,29 +377,59 @@ class WhatsAppWebBridge(
                     range.selectNodeContents(box);
                     sel.removeAllRanges();
                     sel.addRange(range);
-                    document.execCommand('insertText', false, $msgEsc);
+                    let inserted = false;
+                    try {
+                        box.dispatchEvent(new InputEvent('beforeinput', {bubbles:true, cancelable:true, inputType:'insertText', data:$msgEsc}));
+                        inserted = document.execCommand('insertText', false, $msgEsc);
+                    } catch(_) {}
+                    if (!inserted || !(box.innerText || '').trim()) {
+                        const dt = new DataTransfer();
+                        dt.setData('text/plain', $msgEsc);
+                        box.dispatchEvent(new ClipboardEvent('paste', {bubbles:true, cancelable:true, clipboardData:dt}));
+                    }
+                    if (!(box.innerText || '').trim()) {
+                        box.textContent = $msgEsc;
+                        box.dispatchEvent(new InputEvent('input', {bubbles:true, data:$msgEsc, inputType:'insertText'}));
+                    }
                 } catch(e) {
                     box.textContent = $msgEsc;
                     box.dispatchEvent(new InputEvent('input', {bubbles:true, data:$msgEsc, inputType:'insertText'}));
                 }
-                setTimeout(() => {
-                    const sendBtn = document.querySelector('[data-testid="send"], button[aria-label="Send"], span[data-icon="send"], span[data-icon="wds-ic-send-filled"]');
-                    if (sendBtn) {
-                        const clickable = sendBtn.closest('button') || sendBtn;
-                        clickable.click();
-                    } else {
-                        box.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', code:'Enter', keyCode:13, which:13, bubbles:true}));
-                    }
-                }, 90);
-                return JSON.stringify({ok:true});
+                return JSON.stringify({ok:true, len:(box.innerText || '').trim().length});
             })();
         """.trimIndent()
 
-        val raw = evalJs(wv, sendJs).orEmpty()
-        return@withContext if (raw.contains("\"ok\":true")) {
+        val typeRaw = evalJs(wv, typeJs).orEmpty()
+        if (!typeRaw.contains("\"ok\":true")) {
+            return@withContext Result.failure(IllegalStateException("WhatsApp Web compose failed: $typeRaw"))
+        }
+
+        delay(160)
+        val clickSendJs = """
+            (function() {
+                const sendBtn = document.querySelector('[data-testid="send"], button[aria-label="Send" i], span[data-icon="wds-ic-send-filled"], span[data-icon="send"]');
+                if (sendBtn) {
+                    const clickable = sendBtn.closest('button, [role=button]') || sendBtn;
+                    clickable.click();
+                    return JSON.stringify({ok:true, method:'button'});
+                }
+                const box = document.querySelector('#main footer [contenteditable="true"][data-tab], #main footer [contenteditable="true"], [data-testid="conversation-compose-box-input"]');
+                if (box) {
+                    box.focus();
+                    box.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', code:'Enter', keyCode:13, which:13, bubbles:true}));
+                    box.dispatchEvent(new KeyboardEvent('keypress', {key:'Enter', code:'Enter', keyCode:13, which:13, bubbles:true}));
+                    box.dispatchEvent(new KeyboardEvent('keyup', {key:'Enter', code:'Enter', keyCode:13, which:13, bubbles:true}));
+                    return JSON.stringify({ok:true, method:'enter'});
+                }
+                return JSON.stringify({ok:false, err:'Send button not found'});
+            })();
+        """.trimIndent()
+
+        val sendRaw = evalJs(wv, clickSendJs).orEmpty()
+        return@withContext if (sendRaw.contains("\"ok\":true")) {
             Result.success("Sent via Linked WhatsApp Web to $chatName")
         } else {
-            Result.failure(IllegalStateException("WhatsApp Web send failed: $raw"))
+            Result.failure(IllegalStateException("WhatsApp Web send failed: $sendRaw"))
         }
     }
 
@@ -421,11 +489,27 @@ class WhatsAppWebBridge(
 
     private suspend fun openChatInternal(wv: WebView, chatName: String): Boolean {
         val nameEsc = JSONObject.quote(chatName.trim())
+        val phoneTailEsc = JSONObject.quote(
+            WaAccessGuard.extractPhoneDigits(chatName).let { if (it.length >= 8) it.takeLast(10) else "" }
+        )
+        val searchQueryEsc = JSONObject.quote(
+            WaAccessGuard.extractPhoneDigits(chatName).takeIf { WaAccessGuard.looksLikePhoneTarget(chatName) && it.length >= 8 }
+                ?.takeLast(10) ?: chatName.trim()
+        )
         val directClickJs = """
             (function() {
                 const target = $nameEsc.toLowerCase();
-                const items = Array.from(document.querySelectorAll('#pane-side [role=listitem], #pane-side [data-testid="cell-frame-container"]'));
-                const hit = items.find(el => (el.innerText || '').toLowerCase().includes(target));
+                const phoneTail = $phoneTailEsc;
+                const items = Array.from(document.querySelectorAll('#pane-side [role=listitem], #pane-side [role=row], #pane-side [data-testid="cell-frame-container"]'));
+                const hit = items.find(el => {
+                    const txt = (el.innerText || '').toLowerCase();
+                    if (txt.includes(target)) return true;
+                    if (phoneTail && phoneTail.length >= 8) {
+                        const digits = txt.replace(/[^0-9]/g, '');
+                        return digits.includes(phoneTail);
+                    }
+                    return false;
+                });
                 if (hit) {
                     hit.click();
                     return 'OPENED_VISIBLE';
@@ -434,20 +518,36 @@ class WhatsAppWebBridge(
                 if (!search) return 'NOT_FOUND';
                 search.focus();
                 document.execCommand('selectAll', false, null);
-                document.execCommand('insertText', false, $nameEsc);
+                document.execCommand('insertText', false, $searchQueryEsc);
                 return 'SEARCHING';
             })();
         """.trimIndent()
         val first = evalJs(wv, directClickJs)?.trim('"').orEmpty()
         if (first == "OPENED_VISIBLE") return true
         if (first == "SEARCHING") {
-            delay(480)
+            delay(500)
             val pickSearchJs = """
                 (function() {
                     const target = $nameEsc.toLowerCase();
-                    const items = Array.from(document.querySelectorAll('#pane-side [role=listitem], #pane-side [data-testid="cell-frame-container"]'));
-                    const hit = items.find(el => (el.innerText || '').toLowerCase().includes(target));
-                    if (hit) { hit.click(); return 'OPENED_SEARCH'; }
+                    const phoneTail = $phoneTailEsc;
+                    const items = Array.from(document.querySelectorAll('#pane-side [role=listitem], #pane-side [role=row], #pane-side [data-testid="cell-frame-container"]'));
+                    const hit = items.find(el => {
+                        const txt = (el.innerText || '').toLowerCase();
+                        if (txt.includes(target)) return true;
+                        if (phoneTail && phoneTail.length >= 8) {
+                            const digits = txt.replace(/[^0-9]/g, '');
+                            return digits.includes(phoneTail);
+                        }
+                        return false;
+                    });
+                    if (hit) {
+                        hit.click();
+                        setTimeout(() => {
+                            const clearBtn = document.querySelector('#side [aria-label*="Cancel search" i], #side [data-icon="x-alt"], #side button[aria-label*="Back" i]');
+                            if (clearBtn) clearBtn.click();
+                        }, 140);
+                        return 'OPENED_SEARCH';
+                    }
                     return 'NOT_FOUND';
                 })();
             """.trimIndent()
@@ -533,14 +633,36 @@ class WhatsAppWebBridge(
                     return false;
                 }
 
+                window.__waPendingUnreadChats = window.__waPendingUnreadChats || {};
+
+                function consumePendingUnreadFlag(headerTitle) {
+                    const lower = headerTitle.toLowerCase();
+                    const digits = headerTitle.replace(/[^0-9]/g, '');
+                    const tail = digits.length >= 8 ? digits.slice(-10) : '';
+                    const now = Date.now();
+                    let matched = false;
+                    for (const k of Object.keys(window.__waPendingUnreadChats)) {
+                        const ts = window.__waPendingUnreadChats[k] || 0;
+                        if (now - ts > 30000) {
+                            delete window.__waPendingUnreadChats[k];
+                            continue;
+                        }
+                        if (k === lower || (tail && k === tail) || lower.includes(k) || k.includes(lower)) {
+                            delete window.__waPendingUnreadChats[k];
+                            matched = true;
+                        }
+                    }
+                    return matched;
+                }
+
                 window.__waSyncChats = function() {
-                    const rows = Array.from(document.querySelectorAll('#pane-side [role=listitem], #pane-side [data-testid="cell-frame-container"]')).slice(0, 35);
+                    const rows = Array.from(document.querySelectorAll('#pane-side [role=listitem], #pane-side [role=row], #pane-side [data-testid="cell-frame-container"]')).slice(0, 35);
                     const chats = [];
                     rows.forEach(row => {
                         const titleEl = row.querySelector('span[title], [data-testid="cell-frame-title"] span');
                         const name = (titleEl?.getAttribute('title') || titleEl?.innerText || '').trim();
                         if (!name) return;
-                        const unreadBadge = row.querySelector('[aria-label*="unread" i], [data-testid="icon-unread-count"]');
+                        const unreadBadge = row.querySelector('[aria-label*="unread" i], [data-testid="icon-unread-count"], span[aria-label*="অপঠিত"]');
                         const unreadTxt = unreadBadge ? (unreadBadge.innerText || unreadBadge.getAttribute('aria-label') || '1') : '0';
                         const unread = parseInt((unreadTxt.match(/\d+/) || ['0'])[0], 10) || 0;
                         const hasGroupIcon = !!row.querySelector('[data-icon="default-group"], [data-icon="group"]');
@@ -550,6 +672,9 @@ class WhatsAppWebBridge(
                         const isGroup = hasGroupIcon || colonInPreview;
                         chats.push({ name, unread, isGroup, preview });
                         if (unread > 0) {
+                            window.__waPendingUnreadChats[name.toLowerCase()] = Date.now();
+                            const digits = name.replace(/[^0-9]/g, '');
+                            if (digits.length >= 8) window.__waPendingUnreadChats[digits.slice(-10)] = Date.now();
                             window.AndroidWaBridge.onUnreadDetected(name, isGroup);
                         }
                     });
@@ -570,6 +695,8 @@ class WhatsAppWebBridge(
                     const inMsgs = Array.from(document.querySelectorAll('#main .message-in')).slice(-4);
                     const outCmdMsgs = Array.from(document.querySelectorAll('#main .message-out')).slice(-2);
                     const msgs = [...inMsgs, ...outCmdMsgs];
+                    const wasPrimed = !!window.__waActiveChatPrimed[headerTitle];
+                    const pendingUnread = consumePendingUnreadFlag(headerTitle);
 
                     const contextRows = Array.from(document.querySelectorAll('#main .message-in, #main .message-out')).slice(-10).map(r => {
                         const out = r.classList.contains('message-out');
@@ -577,6 +704,7 @@ class WhatsAppWebBridge(
                         return (out ? 'Me: ' : 'Them: ') + t;
                     }).filter(x => x.length > 5);
 
+                    const latestInNode = inMsgs.length > 0 ? inMsgs[inMsgs.length - 1] : null;
                     msgs.forEach(m => {
                         const isOut = m.classList.contains('message-out');
                         const rowWrap = m.closest('[data-id]') || m;
@@ -609,7 +737,8 @@ class WhatsAppWebBridge(
                             seenMsgKeys.delete(first);
                         }
 
-                        if (!window.__waActiveChatPrimed[headerTitle]) return;
+                        const allowUnprimedUnread = !wasPrimed && pendingUnread && !isOut && m === latestInNode;
+                        if (!wasPrimed && !allowUnprimedUnread) return;
 
                         window.AndroidWaBridge.onIncomingDomMessage(JSON.stringify({
                             chatName: headerTitle,
@@ -629,6 +758,7 @@ class WhatsAppWebBridge(
                 }
 
                 window.__waActiveChatPrimed = {};
+                window.__waScanActiveNow = scanActiveMessages;
                 const obs = new MutationObserver(() => {
                     checkLoginState();
                     scanActiveMessages();

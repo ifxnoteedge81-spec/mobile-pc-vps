@@ -68,11 +68,12 @@ class PersonalAiAccessibilityService : AccessibilityService() {
             val pkg = ev.packageName?.toString()
             if (!pkg.isNullOrBlank()) {
                 _activePackage.value = pkg
+                if (!isAgentBusyFlag) return
                 val now = System.currentTimeMillis()
                 if (AccessibilitySafetyGuard.shouldProcessAccessibilityEvent(
                         pkg = pkg,
                         eventType = ev.eventType,
-                        isAgentBusy = isAgentBusyFlag,
+                        isAgentBusy = true,
                         nowMs = now,
                         lastTraverseMs = lastEventTraverseAtMs
                     )

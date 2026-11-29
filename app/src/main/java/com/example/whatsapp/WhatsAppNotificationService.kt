@@ -62,21 +62,24 @@ class WhatsAppNotificationService : NotificationListenerService() {
             val extras = notif.extras ?: return
             val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
             val convTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()?.trim().orEmpty()
-            val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
-            if (title.isBlank() || text.isBlank()) return
-
-            if (shouldIgnoreSystemOrSummaryNotification(title, text)) return
+            val extraText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+            if (title.isBlank()) return
 
             val style = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(notif)
             val selfName = style?.user?.name?.toString()?.trim().orEmpty()
             val latestMsg = style?.messages?.lastOrNull()
+            val latestMsgText = latestMsg?.text?.toString()?.trim().orEmpty()
+            val text = latestMsgText.ifBlank { extraText }
+            if (text.isBlank()) return
+
+            if (shouldIgnoreSystemOrSummaryNotification(title, text)) return
+
             val latestPersonName = latestMsg?.person?.name?.toString()?.trim().orEmpty()
             if (latestPersonName.isNotBlank() &&
                 (latestPersonName.equals("You", ignoreCase = true) ||
                     (selfName.isNotBlank() && latestPersonName.equals(selfName, ignoreCase = true)))
             ) {
-                val latestText = latestMsg?.text?.toString()?.trim().orEmpty()
-                if (WaCommandParser.parse(latestText) == null) return
+                if (WaCommandParser.parse(text) == null) return
             }
 
             val isGroup = convTitle.isNotBlank() || title.contains(": ")
@@ -100,11 +103,13 @@ class WhatsAppNotificationService : NotificationListenerService() {
             val contextLines = extractMessagingStyleLines(style)
             val replyAction = findReplyAction(notif)
             val chatKey = WaChatKeyHelper.normalize(chatName, isGroup)
-            val dedupChatKey = WaAccessGuard.normalizeChatNameForDedup(chatName)
             if (replyAction != null) {
-                quickReplyHandles[chatKey] = replyAction
-                quickReplyHandles[chatName.lowercase()] = replyAction
-                quickReplyHandles[dedupChatKey] = replyAction
+                WaChatKeyHelper.lookupKeys(chatName, isGroup).forEach { key ->
+                    quickReplyHandles[key] = replyAction
+                }
+                if (phoneHint.length in 7..15) {
+                    quickReplyHandles["phone:${phoneHint.takeLast(10)}"] = replyAction
+                }
             }
 
             val bodyLower = text.lowercase()
@@ -223,14 +228,22 @@ class WhatsAppNotificationService : NotificationListenerService() {
             }
         }
 
-        fun sendQuickReply(context: Context, chatKey: String, chatName: String, replyText: String): Boolean {
-            val handle = quickReplyHandles[chatKey]
-                ?: quickReplyHandles[chatName.trim().lowercase()]
-                ?: quickReplyHandles[WaAccessGuard.normalizeChatNameForDedup(chatName)]
-                ?: return false
-            if (System.currentTimeMillis() - handle.capturedAtMs > 15 * 60_000L) {
-                return false
+        fun resolveQuickReplyHandle(chatKey: String, chatName: String): QuickReplyHandle? {
+            val candidates = linkedSetOf(chatKey)
+            candidates.addAll(WaChatKeyHelper.lookupKeys(chatName, isGroup = chatKey.startsWith("grp::")))
+            val now = System.currentTimeMillis()
+            for (k in candidates) {
+                val handle = quickReplyHandles[k] ?: continue
+                if (now - handle.capturedAtMs <= 15 * 60_000L) return handle
             }
+            return null
+        }
+
+        fun hasQuickReplyHandle(chatKey: String, chatName: String): Boolean =
+            resolveQuickReplyHandle(chatKey, chatName) != null
+
+        fun sendQuickReply(context: Context, chatKey: String, chatName: String, replyText: String): Boolean {
+            val handle = resolveQuickReplyHandle(chatKey, chatName) ?: return false
             return runCatching {
                 val intent = Intent()
                 val results = Bundle()

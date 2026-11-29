@@ -84,13 +84,20 @@ jobs:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          CI_VERSION_CODE=$(( ( $(date +%s) - 1700000000 ) / 10 + ${GITHUB_RUN_NUMBER:-1} ))
-          echo "CI_VERSION_CODE=$CI_VERSION_CODE" >> "$GITHUB_ENV"
-          echo "Using monotonic CI_VERSION_CODE=$CI_VERSION_CODE"
-          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
-            gradle assembleRelease -PciVersionCode="$CI_VERSION_CODE" -PciVersionName="1.0.${{ github.run_number }}"
+          PREV_CODE=$(python3 -c 'import json; print(int(json.load(open("site/downloads/version.json")).get("versionCode", 0)))' 2>/dev/null || echo 9582639)
+          RAW_CODE=$(( ( $(date +%s) - 1700000000 ) / 10 + ${GITHUB_RUN_NUMBER:-1} ))
+          MIN_NEXT=$(( PREV_CODE + 1 ))
+          if [ "$RAW_CODE" -lt "$MIN_NEXT" ]; then
+            CI_VERSION_CODE=$MIN_NEXT
           else
-            gradle assembleDebug -PciVersionCode="$CI_VERSION_CODE" -PciVersionName="1.0.${{ github.run_number }}"
+            CI_VERSION_CODE=$RAW_CODE
+          fi
+          echo "CI_VERSION_CODE=$CI_VERSION_CODE" >> "$GITHUB_ENV"
+          echo "Using monotonic CI_VERSION_CODE=$CI_VERSION_CODE (prev=$PREV_CODE)"
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            gradle assembleRelease -PciVersionCode="$CI_VERSION_CODE" -PciVersionName="1.0.${GITHUB_REF_NAME:-main}-${{ github.run_number }}"
+          else
+            gradle assembleDebug -PciVersionCode="$CI_VERSION_CODE" -PciVersionName="1.0.${GITHUB_REF_NAME:-main}-${{ github.run_number }}"
           fi
 
       - name: Verify APK, compute SHA-256 & prepare release metadata
@@ -140,9 +147,9 @@ jobs:
               "sha256": sys.argv[6],
               "minAndroid": "Android 7.0 (API 24)",
               "changelog": [
-                  "Seamless In-Place Updates (No Uninstall Required) & Data Migration Guard",
-                  "Zero-Second Multi-Bot Fast Engine, Auto-Popup Reflex & Multi-Media Targeting",
-                  "100% Free-Tier Gemini 5-Key Pool + OpenRouter Auto-Recovery & GitHub Releases Distribution"
+                  "WhatsApp Bot Fix: Instant Auto-Reply for Both Contacts & Unsaved Numbers via WA Web + Notification Quick-Reply",
+                  "Crash-Free 24/7 Background Survival: WebView Renderer Recovery & Safe Background Accessibility Handling",
+                  "Monotonic In-Place Upgrade Versioning (main-9 -> main-10+ without uninstall or data loss)"
               ]
           }
           with open("site/downloads/version.json", "w") as f:

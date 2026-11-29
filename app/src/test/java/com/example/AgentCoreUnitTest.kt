@@ -1091,4 +1091,57 @@ class AgentCoreUnitTest {
             assertTrue("Backoff out of range: $backoff", backoff in 2_000L..32_000L)
         }
     }
+
+    @Test
+    fun waReplyPolicy_andPhoneNormalization_andMain10UpgradeVersioning() {
+        // Strict whitelist: unselected chats blocked, selected or phone-matched chats allowed
+        assertTrue(
+            !com.example.whatsapp.WaReplyPolicy.shouldAutoReply(
+                whitelistOnlyMode = true,
+                chatAutoReplyEnabled = false,
+                isGroup = false,
+                defaultAutoReplyDm = true,
+                defaultAutoReplyGroup = true,
+                matchedPhoneAutoReplyEnabled = false
+            )
+        )
+        assertTrue(
+            com.example.whatsapp.WaReplyPolicy.shouldAutoReply(
+                whitelistOnlyMode = true,
+                chatAutoReplyEnabled = false,
+                isGroup = false,
+                defaultAutoReplyDm = false,
+                defaultAutoReplyGroup = false,
+                matchedPhoneAutoReplyEnabled = true
+            )
+        )
+        // Open Auto-Reply mode: DMs reply when defaultAutoReplyDm = true even if chatAutoReplyEnabled was false
+        assertTrue(
+            com.example.whatsapp.WaReplyPolicy.shouldAutoReply(
+                whitelistOnlyMode = false,
+                chatAutoReplyEnabled = false,
+                isGroup = false,
+                defaultAutoReplyDm = true,
+                defaultAutoReplyGroup = false
+            )
+        )
+
+        val keysA = com.example.whatsapp.WaChatKeyHelper.lookupKeys("+880 1712-345678", isGroup = false)
+        val keysB = com.example.whatsapp.WaChatKeyHelper.lookupKeys("01712345678", isGroup = false)
+        assertTrue(keysA.intersect(keysB.toSet()).isNotEmpty())
+        assertEquals(
+            com.example.whatsapp.WaAccessGuard.normalizeChatNameForDedup("+880 1712-345678"),
+            com.example.whatsapp.WaAccessGuard.normalizeChatNameForDedup("01712345678")
+        )
+
+        // main-9 (9582639) -> main-10 (>= 9582640) upgrade check
+        assertTrue(
+            com.example.runtime.AppUpdateChecker.isRemoteNewer(
+                installedVersionCode = 9582639L,
+                installedVersionName = "1.0.main-9",
+                remoteVersionCode = 9582640L,
+                remoteVersionLabel = "main-10"
+            )
+        )
+    }
 }
