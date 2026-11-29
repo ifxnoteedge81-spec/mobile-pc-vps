@@ -1,18 +1,18 @@
 {
   "appName": "Personal AI Computer",
-  "version": "main-11",
-  "versionCode": 9594763,
+  "version": "main-12",
+  "versionCode": 9595613,
   "buildType": "debug-build",
-  "releaseDate": "2026-11-29T10:19:12Z",
+  "releaseDate": "2026-11-29T12:40:37Z",
   "apkFile": "downloads/personal-ai-computer.apk",
   "releaseDownloadUrl": "https://github.com/ifxnoteedge81-spec/mobile-pc-vps/releases/download/latest/personal-ai-computer.apk",
   "repo": "ifxnoteedge81-spec/mobile-pc-vps",
-  "sizeBytes": 22451962,
-  "sha256": "954218947729bbdeb8efd73ef80a7b4da70174f817a0f9a16f2c72c5e9c63dbf",
+  "sizeBytes": 22615802,
+  "sha256": "7576d5a9adecd44bae07fe21e26e0feb7efce67dc32db7a5a9f48d538d94a5fb",
   "minAndroid": "Android 7.0 (API 24)",
   "changelog": [
-    "WhatsApp Bot Fix: Instant Auto-Reply for Both Contacts & Unsaved Numbers via WA Web + Notification Quick-Reply",
-    "Crash-Free 24/7 Background Survival: WebView Renderer Recovery & Safe Background Accessibility Handling",
-    "Monotonic In-Place Upgrade Versioning (main-9 -> main-10+ without uninstall or data loss)"
+    "WhatsApp Production Engine: Anti-Ban Human Typing, Dhaka Clock Sync, 4 Tones, BD Dialects & Offline Emotional Fallback",
+    "Group AI 1st-Person Clone + Emoji Reactions + Admin-Safe Anti-Link Delete & Own-Number Self-Chat Copilot (0 Tokens)",
+    "Story Responder & Zero-Token Media Reader + Monotonic In-Place Upgrade over main-11 (9594763)"
   ]
 }
