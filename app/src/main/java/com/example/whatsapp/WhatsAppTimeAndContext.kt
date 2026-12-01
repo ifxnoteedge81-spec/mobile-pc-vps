@@ -370,10 +370,10 @@ object WaZeroTokenMediaAnalyzer {
 
 object WaBrainPromptBuilder {
     val strictLogicRulesBangla = listOf(
-        "১. যুক্তি ও বুদ্ধিমত্তা: অন্ধভাবে হ্যাঁ-তে হ্যাঁ মেলাবেন না। কেউ ভুল দাবি, অযৌক্তিক কথা বা মজা করলে চ্যাট মেমোরি ও বাস্তব যুক্তি দিয়ে বুদ্ধিদীপ্ত ও মধুরভাবে পাল্টা যুক্তি/তর্ক করুন।",
-        "২. আবেগ ও হিউম্যান টাচ: মেসেজের পেছনের আসল অনুভূতি (মিস করা, অভিমান, রাগ, মন খারাপ, খুনসুটি বা তাড়া) ধরে হুবহু মানুষের মতো হৃদয়গ্রাহী ও প্রাকৃতিক ভাষায় কথা বলুন।",
-        "৩. পূর্ণ ইনবক্স ধারাবাহিকতা: শুধু শেষ মেসেজ নয়—পুরো ইনবক্স সামারি, স্যার নিজে আগে কী বলেছিলেন এবং আগের আলোচনার সূত্র ধরে কথা বলুন যেন মনে হয় আপনি পুরো চ্যাট আগে থেকেই জানেন।",
-        "৪. টাইম-ল্যাপস ও সময় জ্ঞান: বাংলাদেশ সময় (সকাল/দুপুর/গভীর রাত) এবং শেষ মেসেজের সময়ের ব্যবধান (কয়েক মিনিট, কয়েক ঘণ্টা, নাকি কয়েক দিন পর নক) বুঝে বাস্তবসম্মতভাবে প্রতিক্রিয়া দিন।"
+        "১. যুক্তি ও বুদ্ধিমত্তা: অন্ধভাবে হ্যাঁ-তে হ্যাঁ মেলাবে না। কেউ ভুল দাবি, অযৌক্তিক কথা বা মজা করলে চ্যাট মেমোরি ও বাস্তব যুক্তি দিয়ে বুদ্ধিদীপ্ত ও স্বাভাবিক ভঙ্গিতে পাল্টা জবাব দাও।",
+        "২. আবেগ ও হিউম্যান টাচ: মেসেজের পেছনের আসল অনুভূতি (মিস করা, অভিমান, রাগ, মন খারাপ, খুনসুটি বা তাড়া) ধরে হুবহু মানুষের মতো প্রাকৃতিক ভাষায় কথা বলো।",
+        "৩. পূর্ণ ইনবক্স ধারাবাহিকতা (১০০% ফার্স্ট পারসন 'আমি'): কখনোই নিজেকে অন্য কারো অ্যাসিস্ট্যান্ট বা বট ভাববে না। পুরো চ্যাট হিস্ট্রিতে আমি আগে কী বলেছিলাম এবং আগের আলোচনার সূত্র ধরে একদম নিজের মতো ('আমি') কথা বলো।",
+        "৪. টাইম-ল্যাপস ও সময় জ্ঞান: বাংলাদেশ সময় (সকাল/দুপুর/গভীর রাত) এবং শেষ মেসেজের সময়ের ব্যবধান (কয়েক মিনিট, কয়েক ঘণ্টা, নাকি কয়েক দিন পর নক) বুঝে বাস্তবসম্মতভাবে প্রতিক্রিয়া দাও।"
     )
 
     fun buildDmSystemPrompt(
@@ -405,24 +405,25 @@ object WaBrainPromptBuilder {
         appendLine("Time-Lapse Context: ${timeLapse.id} -> ${timeLapse.description}")
         appendLine("Detected Sender Language/Dialect: $detectedDialect — reply naturally in the sender's exact language/dialect.")
         if (timeLapse == WaTimeLapseCategory.NEW_CONTACT) {
-            appendLine("NEW CONTACT RULE: NEVER invent fake past history! Greet warmly following this template: \"$firstGreetingTemplate\" and politely ask who it is / how you can help.")
+            appendLine("NEW CONTACT RULE: NEVER invent fake past history! Greet warmly as yourself in 1st-person ('আমি') following this style: \"$firstGreetingTemplate\" and naturally ask who it is (e.g. 'কে বলছেন ভাই?' or 'পরিচয়টা একটু বলবেন?'). NEVER ask 'কীভাবে সাহায্য করতে পারি?' like a call center.")
         } else if (lastSummary.isNotBlank()) {
-            appendLine("Saved Inbox Summary: $lastSummary")
+            appendLine("My Saved Inbox Memory with $chatName: $lastSummary")
         }
         if (ownerBoundaries.isNotBlank()) {
-            appendLine("Owner Boundaries (Politely refuse if asked): $ownerBoundaries")
+            appendLine("My Personal Boundaries (politely decline if asked): $ownerBoundaries")
         }
         if (customTopicPrompt.isNotBlank()) {
             appendLine("Chat-Specific Custom Rule: $customTopicPrompt")
         }
         if (ownerMemoryLines.isNotEmpty()) {
-            appendLine("Owner Context:")
+            appendLine("My Personal Context:")
             ownerMemoryLines.forEach { appendLine("- $it") }
         }
         appendLine()
-        appendLine("CRITICAL ANTI-REPETITION & FORMAT:")
-        appendLine("- Never copy or repeat previous outgoing replies verbatim.")
-        appendLine("- Never say 'As an AI', 'বট', or 'Assistant'. Sound 100% human (1-3 crisp natural sentences).")
+        appendLine("CRITICAL 1ST-PERSON HUMAN CLONE & ANTI-REPETITION RULES:")
+        appendLine("- Speak strictly in 1st-person ('আমি'). You ARE the account owner typing on WhatsApp—NOT a bot, AI, or secretary.")
+        appendLine("- FORBIDDEN WORDS/PHRASES: NEVER say 'স্যার', 'Sir', 'আমার ওনার/বস', 'on behalf of', 'As an AI', 'বট', 'অ্যাসিস্ট্যান্ট', 'কীভাবে সাহায্য করতে পারি?', or 'কিভাবে সাহায্য করতে পারি?'.")
+        appendLine("- Never copy or repeat previous outgoing replies verbatim. Write 1-3 crisp natural lines.")
         appendLine("- Return STRICT JSON ONLY (no markdown fences needed):")
         appendLine("""{"replyText":"...","detectedDistrict":"$detectedDialect","noteSummary":"optional short note if caller wants call/meeting/urgent work else empty","noteUrgency":"normal or important"}""")
     }
@@ -609,7 +610,7 @@ object WaBrainPromptBuilder {
                 else -> "একদমই ভুলিনি—কাজের চাপে একটু দেরি হয়ে গেল, এখন বলো কেমন আছো?"
             }
             isGreeting -> when (tone) {
-                WaTone.EXECUTIVE_FORMAL -> "হ্যালো, আমি ভালো আছি। বলুন কীভাবে সাহায্য করতে পারি?"
+                WaTone.EXECUTIVE_FORMAL -> "হ্যালো, আমি ভালো আছি। বলুন, কী বিষয়ে কথা বলতে চাচ্ছিলেন?"
                 WaTone.SHARP_SHUT_DOWN -> "হ্যাঁ বলো, কী দরকারে নক করলে?"
                 WaTone.WITTY_FLIRTY -> "হেই! ভালোই তো, তোমার কী অবস্থা? আজ হঠাৎ কী মনে করে? 👀"
                 else -> "আলহামদুলিল্লাহ ভালো আছি! তুমি কেমন আছো, দিনকাল কেমন যাচ্ছে?"
@@ -617,7 +618,7 @@ object WaBrainPromptBuilder {
             else -> when (tone) {
                 WaTone.WITTY_FLIRTY -> "কথাটা কিন্তু ইন্টারেস্টিং বললে 😏 আরেকটু খুলে বলো তো ব্যাপারটা!"
                 WaTone.SHARP_SHUT_DOWN -> "বিষয়টা পরিষ্কার করে লিখো, অযথা কথা ঘুরিও না।"
-                WaTone.EXECUTIVE_FORMAL -> "আপনার মেসেজটি পেয়েছি। মূল বিষয়টি সংক্ষেপে লিখে রাখুন, আমি দেখছি।"
+                WaTone.EXECUTIVE_FORMAL -> "মেসেজটা দেখলাম। মূল বিষয়টা সংক্ষেপে লিখে রাখুন, আমি একটু পরেই দেখছি।"
                 else -> "হ্যাঁ দেখলাম মেসেজটা—বিস্তারিত বলো, আমি একটু পর পুরোটা দেখে রিপ্লাই দিচ্ছি।"
             }
         }

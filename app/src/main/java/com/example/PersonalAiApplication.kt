@@ -139,7 +139,15 @@ class AppContainer(context: Context) {
             report.take(900)
         }
 
-        // Sweep overdue WhatsApp scheduled items, start 24/7 Keep-Alive daemon & auto-boot WA bridge
+        // Sync independent feature flags dynamically so background services always obey user toggles
+        appScope.launch(Dispatchers.IO) {
+            settingsStore.settings.collect { current ->
+                com.example.accessibility.PersonalAiAccessibilityService.setVirtualHandsActive(current.virtualHandsEnabled)
+                com.example.whatsapp.WhatsAppNotificationService.isNotificationReplyEnabledFlag = current.waNotificationReplyEnabled
+            }
+        }
+
+        // Sweep overdue WhatsApp scheduled items, start 24/7 Keep-Alive daemon & auto-boot active modules
         workScheduler.ensureKeepAliveWatchdogScheduled()
         appScope.launch(Dispatchers.IO) {
             runCatching {
@@ -149,38 +157,51 @@ class AppContainer(context: Context) {
             }
             runCatching {
                 val current = settingsStore.settings.first()
+                com.example.accessibility.PersonalAiAccessibilityService.setVirtualHandsActive(current.virtualHandsEnabled)
+                com.example.whatsapp.WhatsAppNotificationService.isNotificationReplyEnabledFlag = current.waNotificationReplyEnabled
+
                 val shouldKeepAlive = com.example.scheduler.KeepAlivePolicy.shouldKeepBackgroundDaemonAlive(
                     keepAliveEnabled = current.backgroundKeepAliveEnabled,
-                    waBotEnabled = current.waBotEnabled,
+                    waWebEnabled = current.waWebEnabled,
+                    waNotificationReplyEnabled = current.waNotificationReplyEnabled,
+                    virtualHandsEnabled = current.virtualHandsEnabled,
                     handsFreeVoiceEnabled = current.voiceHandsFreeEnabled,
                     hasPendingWork = false
                 )
                 if (shouldKeepAlive) {
-                    com.example.scheduler.AgentForegroundService.startOrRefresh(
-                        context,
-                        if (current.waBotEnabled) "24/7 Active • WhatsApp AI Bot & Virtual Hands Ready"
-                        else "24/7 Background Engine Active • Virtual Hands Ready"
-                    )
+                    val label = when {
+                        current.waWebEnabled -> "24/7 Active • WhatsApp Web Live"
+                        current.waNotificationReplyEnabled -> "24/7 Active • Notification Quick-Reply"
+                        current.virtualHandsEnabled -> "24/7 Active • Virtual Hands Ready"
+                        else -> "24/7 Background Engine Active"
+                    }
+                    com.example.scheduler.AgentForegroundService.startOrRefresh(context, label)
                 }
-                if (current.waBotEnabled) {
+                if (current.waNotificationReplyEnabled) {
                     com.example.whatsapp.WhatsAppNotificationService.requestRebindIfNeeded(context)
+                }
+                if (current.waWebEnabled) {
                     kotlinx.coroutines.withContext(Dispatchers.Main) {
                         whatsAppWebBridge.ensureInitialized(loadIfNeeded = true)
                     }
                 }
             }
-            // Lightweight periodic keep-alive heartbeat for detached WhatsApp Web & NotificationListener rebind
+            // Continuous keep-alive safety net complementing AgentForegroundService's 12s pulse
             while (true) {
-                kotlinx.coroutines.delay(45_000L)
+                kotlinx.coroutines.delay(30_000L)
                 runCatching {
                     val current = settingsStore.settings.first()
-                    if (current.waBotEnabled) {
+                    if (current.waNotificationReplyEnabled) {
                         com.example.whatsapp.WhatsAppNotificationService.requestRebindIfNeeded(context)
                         whatsAppBotEngine.refreshNotificationStatus()
+                    }
+                    if (current.waWebEnabled) {
                         kotlinx.coroutines.withContext(Dispatchers.Main) {
                             whatsAppWebBridge.ensureInitialized(loadIfNeeded = true)
                             whatsAppWebBridge.pulseKeepAlive()
                         }
+                    }
+                    if (current.waWebEnabled || current.waNotificationReplyEnabled) {
                         whatsAppBotEngine.sweepDueScheduledDispatches()
                     }
                 }

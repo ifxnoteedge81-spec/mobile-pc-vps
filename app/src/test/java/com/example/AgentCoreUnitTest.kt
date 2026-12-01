@@ -1312,4 +1312,141 @@ class AgentCoreUnitTest {
         assertEquals(com.example.whatsapp.WaCommandAction.ToggleGroupAi(enable = true, mode = "mention_only"), com.example.whatsapp.WaCommandParser.parse(".groupai mode mention"))
         assertTrue(com.example.whatsapp.WaModerationDetector.containsLink("Check bit.ly/3xYz or instagram.com/test"))
     }
+
+    @Test
+    fun independentTogglesAndHumanFirstPersonTone_areEnforced() {
+        // 1. KeepAlivePolicy keeps WA Web 24/7, Notification Reply, and Virtual Hands isolated
+        assertTrue(
+            com.example.scheduler.KeepAlivePolicy.shouldStartWhatsAppBridgeOnWake(waWebEnabled = true)
+        )
+        assertTrue(
+            !com.example.scheduler.KeepAlivePolicy.shouldStartWhatsAppBridgeOnWake(waWebEnabled = false)
+        )
+        assertTrue(
+            !com.example.scheduler.KeepAlivePolicy.shouldRebindNotificationListener(
+                waNotificationReplyEnabled = false,
+                permissionGrantedInSettings = true,
+                isListenerBound = false,
+                waBotEnabled = false
+            )
+        )
+        assertTrue(
+            com.example.scheduler.KeepAlivePolicy.shouldRebindNotificationListener(
+                waNotificationReplyEnabled = true,
+                permissionGrantedInSettings = true,
+                isListenerBound = false,
+                waBotEnabled = false
+            )
+        )
+        assertTrue(
+            com.example.scheduler.KeepAlivePolicy.shouldKeepBackgroundDaemonAlive(
+                keepAliveEnabled = false,
+                waWebEnabled = false,
+                waNotificationReplyEnabled = false,
+                virtualHandsEnabled = true
+            )
+        )
+
+        // 2. Human 1st-person "আমি" clone defaults & legacy robotic sanitization
+        val persona = com.example.storage.AppSettings.DEFAULT_HUMAN_PERSONA
+        val greeting = com.example.storage.AppSettings.DEFAULT_HUMAN_GREETING
+        assertTrue(persona.contains("আমি নিজেই"))
+        assertTrue(!persona.contains("Personal WhatsApp assistant"))
+        assertTrue(!greeting.contains("সাহায্য করতে পারি"))
+        assertEquals(
+            persona,
+            com.example.storage.AppSettings.sanitizeHumanPersona("You are replying on behalf of your owner.")
+        )
+        assertEquals(
+            greeting,
+            com.example.storage.AppSettings.sanitizeHumanGreeting("হ্যালো! কীভাবে সাহায্য করতে পারি?")
+        )
+
+        val dhakaDay = com.example.whatsapp.WaDhakaClockSnapshot(
+            dateKey = "2026-12-01",
+            timeLabel = "15:10",
+            weekdayShort = "Tue",
+            hour24 = 15,
+            phase = com.example.whatsapp.WaDayPhase.AFTERNOON
+        )
+        val offlineReply = com.example.whatsapp.WaBrainPromptBuilder.buildOfflineEmotionalFallback(
+            incomingBody = "তুমি কেমন আছো?",
+            tone = com.example.whatsapp.WaTone.WARM_POLITE,
+            dhaka = dhakaDay,
+            timeLapse = com.example.whatsapp.WaTimeLapseCategory.ACTIVE_CHAT,
+            policy = com.example.whatsapp.WaContactPolicy.NORMAL,
+            firstGreetingTemplate = greeting
+        )
+        assertTrue(!offlineReply.contains("স্যার"))
+        assertTrue(!offlineReply.contains("সাহায্য করতে পারি"))
+    }
+
+    @Test
+    fun customGithubRepoSync_andCloudBuildParsers_workAcrossFormats() {
+        assertEquals(
+            "myuser/my-android-app",
+            com.example.runtime.AppUpdateChecker.normalizeRepoSlug("myuser/my-android-app")
+        )
+        assertEquals(
+            "myuser/my-android-app",
+            com.example.runtime.AppUpdateChecker.normalizeRepoSlug("https://github.com/myuser/my-android-app.git/")
+        )
+        assertEquals(
+            "myuser/my-android-app",
+            com.example.runtime.AppUpdateChecker.normalizeRepoSlug("github.com/myuser/my-android-app/releases/latest")
+        )
+        assertEquals(
+            "",
+            com.example.runtime.AppUpdateChecker.normalizeRepoSlug("invalid single segment")
+        )
+
+        val wfJson = """
+            {
+              "workflows": [
+                {"id": 101, "name": "Docs", "path": ".github/workflows/pages.yml", "state": "active"},
+                {"id": 202, "name": "Android Build & GitHub Deploy", "path": ".github/workflows/android-build.yml", "state": "active"}
+              ]
+            }
+        """.trimIndent()
+        assertEquals(202L, com.example.runtime.AppUpdateChecker.pickAndroidBuildWorkflowId(wfJson))
+
+        val runsJson = """
+            {
+              "workflow_runs": [
+                {
+                  "id": 998877,
+                  "run_number": 13,
+                  "name": "Android Build & GitHub Deploy",
+                  "status": "completed",
+                  "conclusion": "success",
+                  "head_branch": "main",
+                  "html_url": "https://github.com/myuser/my-android-app/actions/runs/998877",
+                  "updated_at": "2026-12-01T18:00:00Z",
+                  "head_commit": {"message": "feat: repo sync\nbody"}
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsedRun = com.example.runtime.AppUpdateChecker.parseLatestBuildRunJson(runsJson)!!
+        assertEquals(13, parsedRun.runNumber)
+        assertEquals("completed", parsedRun.status)
+        assertEquals("success", parsedRun.conclusion)
+        assertEquals("feat: repo sync", parsedRun.commitTitle)
+
+        val customUpdate = com.example.runtime.AppUpdateChecker.parseVersionJson(
+            rawJson = """{"version":"main-13","versionCode":9600001}""",
+            installedVersionCode = 9594764L,
+            installedVersionName = "1.0.main-12",
+            repoSlug = "myuser/my-android-app"
+        )
+        assertTrue(customUpdate.isUpdateAvailable)
+        assertEquals(
+            "https://github.com/myuser/my-android-app/releases/latest/download/personal-ai-computer.apk",
+            customUpdate.downloadUrl
+        )
+        assertEquals(
+            "enc_github_pat",
+            com.example.security.SecureKeyStore.SecretSlot.GITHUB_PAT.prefKey
+        )
+    }
 }

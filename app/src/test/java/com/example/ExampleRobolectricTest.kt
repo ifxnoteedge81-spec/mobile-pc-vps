@@ -2,6 +2,7 @@ package com.example
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.flow.first
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -247,6 +248,7 @@ class ExampleRobolectricTest {
         ownerPhone = "+8801700000000",
         ownerOnlyCommands = true
       )
+      settingsStore.setWaNotificationReplyEnabled(true)
       val logger = com.example.security.NetworkAuditLogger()
       val keyStore = com.example.security.SecureKeyStore(context)
       val router = com.example.ai.AiModelRouter(
@@ -296,6 +298,22 @@ class ExampleRobolectricTest {
       assert(storedChat!!.autoReplyEnabled)
       assert(engine.state.value.recentEvents.none { it.kind == "FILTERED" })
 
+      // 2b. Independent channel gating: turning Notification Quick-Reply OFF stops NOTIFICATION channel even while WA Web is ON
+      settingsStore.setWaNotificationReplyEnabled(false)
+      engine.processIncomingMessage(
+        com.example.whatsapp.WaIncomingMessage(
+          chatName = "+880 1799-887766",
+          senderName = "+880 1799-887766",
+          isGroup = false,
+          body = "হ্যালো ভাই",
+          hasLink = false,
+          isSticker = false,
+          senderPhoneHint = "8801799887766",
+          sourceChannel = "NOTIFICATION"
+        )
+      )
+      assertEquals(null, repo.getWhatsAppChatByKey("dm::+880 1799-887766"))
+
       // 3. Owner Manual Takeover pauses AI for external contact
       engine.processIncomingMessage(
         com.example.whatsapp.WaIncomingMessage(
@@ -312,7 +330,7 @@ class ExampleRobolectricTest {
       val afterTakeover = repo.getWhatsAppChatByKey("dm::+880 1712-345678")
       assert(afterTakeover!!.takeoverPausedUntil > System.currentTimeMillis())
 
-      // 4. Self-Chat Copilot ClearTakeovers resets pause with 0 AI tokens
+      // 4. Self-Chat Copilot ClearTakeovers & Global .antilink delete on update state with 0 AI tokens
       engine.processIncomingMessage(
         com.example.whatsapp.WaIncomingMessage(
           chatName = "+8801700000000",
@@ -327,6 +345,20 @@ class ExampleRobolectricTest {
       )
       val afterClear = repo.getWhatsAppChatByKey("dm::+880 1712-345678")
       assertEquals(0L, afterClear!!.takeoverPausedUntil)
+
+      engine.processIncomingMessage(
+        com.example.whatsapp.WaIncomingMessage(
+          chatName = "+8801700000000",
+          senderName = "You",
+          isGroup = false,
+          body = ".antilink delete on",
+          hasLink = false,
+          isSticker = false,
+          isFromMe = true,
+          sourceChannel = "WA_WEB"
+        )
+      )
+      assert(settingsStore.settings.first().waGlobalAntiLink)
 
       // Verify Room Migration 4->5 registration
       assertEquals(4, com.example.storage.AppDatabase.MIGRATION_4_5.startVersion)

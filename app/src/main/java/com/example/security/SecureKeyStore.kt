@@ -106,7 +106,8 @@ class SecureKeyStore(context: Context) {
         GEMINI_API_KEY_4("enc_gemini_api_key_4", "Google Gemini API Key #4"),
         GEMINI_API_KEY_5("enc_gemini_api_key_5", "Google Gemini API Key #5"),
         OPENROUTER_API_KEY("enc_openrouter_api_key", "OpenRouter API Key"),
-        YOUTUBE_OAUTH_TOKEN("enc_youtube_oauth_token", "YouTube Data API OAuth Token")
+        YOUTUBE_OAUTH_TOKEN("enc_youtube_oauth_token", "YouTube Data API OAuth Token"),
+        GITHUB_PAT("enc_github_pat", "GitHub Token (Cloud Build / Private Repo)")
     }
 
     companion object {

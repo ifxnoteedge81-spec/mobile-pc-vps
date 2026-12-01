@@ -44,6 +44,9 @@ data class AppSettings(
     val preferredLanguage: String = "Auto (Bangla & English)",
     val pendingRestartNotice: Boolean = false,
     val waBotEnabled: Boolean = false,
+    val waWebEnabled: Boolean = false,
+    val waNotificationReplyEnabled: Boolean = false,
+    val virtualHandsEnabled: Boolean = false,
     val waDefaultAutoReplyDm: Boolean = false,
     val waDefaultAutoReplyGroup: Boolean = false,
     val waGlobalAntiLink: Boolean = false,
@@ -53,7 +56,7 @@ data class AppSettings(
     val waOwnerName: String = "",
     val waWhitelistOnlyMode: Boolean = true,
     val waOwnerOnlyCommands: Boolean = true,
-    val waBotPersona: String = "You are a warm, smart, natural-sounding personal WhatsApp assistant replying on behalf of your owner. Speak like a real human friend or helpful assistant—never robotic, never say 'As an AI', and never write stiff bulleted essays for casual messages. Match the sender's language (natural Bangla, Banglish, or English) and stay concise and context-aware.",
+    val waBotPersona: String = DEFAULT_HUMAN_PERSONA,
     val waAiBrainEnabled: Boolean = true,
     val waTone: String = "witty_flirty", // witty_flirty, warm_polite, executive_formal, sharp_shut_down
     val waDailyReplyLimit: Int = 120,
@@ -66,8 +69,8 @@ data class AppSettings(
     val waStoryWhitelistMode: String = "selected_only", // all, selected_only
     val waStoryWhitelistContacts: String = "",
     val waStoryCustomPrompt: String = "",
-    val waFirstGreetingTemplate: String = "হ্যালো! কেমন আছেন? কীভাবে সাহায্য করতে পারি?",
-    val waOwnerBoundaries: String = "বাসা বা রুম ভাড়া দেওয়া, টাকা ধার দেওয়া, বা অজানা কোনো ইনভেস্টমেন্ট অফার বিনয়ের সাথে সরাসরি না করে দিন।",
+    val waFirstGreetingTemplate: String = DEFAULT_HUMAN_GREETING,
+    val waOwnerBoundaries: String = "বাসা বা রুম ভাড়া দেওয়া, টাকা ধার দেওয়া, বা অজানা কোনো ইনভেস্টমেন্ট অফার হলে আমি ভদ্রভাবে সরাসরি না করে দিই।",
     val waOwnerNotesJson: String = "[]",
     val voiceOwnerEmbeddingJson: String = "",
     val voiceSampleCount: Int = 0,
@@ -77,8 +80,35 @@ data class AppSettings(
     val voiceSpokenFeedbackEnabled: Boolean = true,
     val miniAiEnabled: Boolean = true,
     val miniAiTokenSaverConfidence: Float = 0.78f,
-    val backgroundKeepAliveEnabled: Boolean = true
-)
+    val backgroundKeepAliveEnabled: Boolean = true,
+    val updateRepoSlug: String = com.example.runtime.AppUpdateChecker.DEFAULT_REPO_SLUG,
+    val autoCheckUpdatesEnabled: Boolean = true,
+    val lastNotifiedVersionCode: Long = 0L
+) {
+    companion object {
+        const val DEFAULT_HUMAN_PERSONA =
+            "আমি নিজেই আমার WhatsApp থেকে উত্তর দিচ্ছি। আমি কোনো বট, AI বা অ্যাসিস্ট্যান্ট নই — একদম নিজের মতো করে প্রাকৃতিক, সংক্ষিপ্ত ও আন্তরিক বাংলা, বাংলিশ বা ইংরেজিতে কথা বলি। কখনোই 'স্যার', 'As an AI', বা কাস্টমার কেয়ারের মতো 'কীভাবে সাহায্য করতে পারি?' বলব না।"
+        const val DEFAULT_HUMAN_GREETING = "হ্যালো! বলো, কী খবর?"
+
+        fun sanitizeHumanPersona(raw: String?): String {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isBlank()) return DEFAULT_HUMAN_PERSONA
+            val lower = trimmed.lowercase()
+            val hasRoboticLegacy = lower.contains("on behalf of your owner") ||
+                lower.contains("personal whatsapp assistant") ||
+                lower.contains("helpful assistant") ||
+                lower.contains("কীভাবে সাহায্য করতে পারি") ||
+                lower.contains("কিভাবে সাহায্য করতে পারি")
+            return if (hasRoboticLegacy) DEFAULT_HUMAN_PERSONA else trimmed
+        }
+
+        fun sanitizeHumanGreeting(raw: String?): String {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isBlank()) return DEFAULT_HUMAN_GREETING
+            return if (trimmed.contains("সাহায্য করতে পারি")) DEFAULT_HUMAN_GREETING else trimmed
+        }
+    }
+}
 
 class SettingsDataStore(private val context: Context) {
 
@@ -100,6 +130,9 @@ class SettingsDataStore(private val context: Context) {
         val PREFERRED_LANGUAGE = stringPreferencesKey("preferred_language")
         val PENDING_RESTART_NOTICE = booleanPreferencesKey("pending_restart_notice")
         val WA_BOT_ENABLED = booleanPreferencesKey("wa_bot_enabled")
+        val WA_WEB_ENABLED = booleanPreferencesKey("wa_web_enabled")
+        val WA_NOTIFICATION_REPLY_ENABLED = booleanPreferencesKey("wa_notification_reply_enabled")
+        val VIRTUAL_HANDS_ENABLED = booleanPreferencesKey("virtual_hands_enabled")
         val WA_DEFAULT_AUTO_REPLY_DM = booleanPreferencesKey("wa_default_auto_reply_dm")
         val WA_DEFAULT_AUTO_REPLY_GROUP = booleanPreferencesKey("wa_default_auto_reply_group")
         val WA_GLOBAL_ANTI_LINK = booleanPreferencesKey("wa_global_anti_link")
@@ -134,6 +167,9 @@ class SettingsDataStore(private val context: Context) {
         val MINI_AI_ENABLED = booleanPreferencesKey("mini_ai_enabled")
         val MINI_AI_CONFIDENCE = floatPreferencesKey("mini_ai_confidence")
         val BACKGROUND_KEEP_ALIVE = booleanPreferencesKey("background_keep_alive_enabled")
+        val UPDATE_REPO_SLUG = stringPreferencesKey("update_repo_slug")
+        val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates_enabled")
+        val LAST_NOTIFIED_VERSION_CODE = androidx.datastore.preferences.core.longPreferencesKey("last_notified_version_code")
     }
 
     val settings: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -154,7 +190,11 @@ class SettingsDataStore(private val context: Context) {
             maxConcurrency = prefs[Keys.MAX_CONCURRENCY] ?: 2,
             preferredLanguage = prefs[Keys.PREFERRED_LANGUAGE] ?: "Auto (Bangla & English)",
             pendingRestartNotice = prefs[Keys.PENDING_RESTART_NOTICE] ?: false,
-            waBotEnabled = prefs[Keys.WA_BOT_ENABLED] ?: false,
+            waWebEnabled = prefs[Keys.WA_WEB_ENABLED] ?: (prefs[Keys.WA_BOT_ENABLED] ?: false),
+            waNotificationReplyEnabled = prefs[Keys.WA_NOTIFICATION_REPLY_ENABLED] ?: false,
+            virtualHandsEnabled = prefs[Keys.VIRTUAL_HANDS_ENABLED] ?: false,
+            waBotEnabled = (prefs[Keys.WA_WEB_ENABLED] ?: (prefs[Keys.WA_BOT_ENABLED] ?: false)) ||
+                (prefs[Keys.WA_NOTIFICATION_REPLY_ENABLED] ?: false),
             waDefaultAutoReplyDm = prefs[Keys.WA_DEFAULT_AUTO_REPLY_DM] ?: false,
             waDefaultAutoReplyGroup = prefs[Keys.WA_DEFAULT_AUTO_REPLY_GROUP] ?: false,
             waGlobalAntiLink = prefs[Keys.WA_GLOBAL_ANTI_LINK] ?: false,
@@ -164,8 +204,7 @@ class SettingsDataStore(private val context: Context) {
             waOwnerName = prefs[Keys.WA_OWNER_NAME] ?: "",
             waWhitelistOnlyMode = prefs[Keys.WA_WHITELIST_ONLY] ?: true,
             waOwnerOnlyCommands = prefs[Keys.WA_OWNER_ONLY_COMMANDS] ?: true,
-            waBotPersona = prefs[Keys.WA_BOT_PERSONA]?.takeIf { it.isNotBlank() }
-                ?: "You are a warm, smart, natural-sounding personal WhatsApp assistant replying on behalf of your owner. Speak like a real human friend or helpful assistant—never robotic, never say 'As an AI', and never write stiff bulleted essays for casual messages. Match the sender's language (natural Bangla, Banglish, or English) and stay concise and context-aware.",
+            waBotPersona = AppSettings.sanitizeHumanPersona(prefs[Keys.WA_BOT_PERSONA]),
             waAiBrainEnabled = prefs[Keys.WA_AI_BRAIN_ENABLED] ?: true,
             waTone = prefs[Keys.WA_TONE]?.takeIf { it.isNotBlank() } ?: "witty_flirty",
             waDailyReplyLimit = prefs[Keys.WA_DAILY_REPLY_LIMIT] ?: 120,
@@ -178,10 +217,9 @@ class SettingsDataStore(private val context: Context) {
             waStoryWhitelistMode = prefs[Keys.WA_STORY_WHITELIST_MODE]?.takeIf { it.isNotBlank() } ?: "selected_only",
             waStoryWhitelistContacts = prefs[Keys.WA_STORY_WHITELIST_CONTACTS] ?: "",
             waStoryCustomPrompt = prefs[Keys.WA_STORY_CUSTOM_PROMPT] ?: "",
-            waFirstGreetingTemplate = prefs[Keys.WA_FIRST_GREETING_TEMPLATE]?.takeIf { it.isNotBlank() }
-                ?: "হ্যালো! কেমন আছেন? কীভাবে সাহায্য করতে পারি?",
+            waFirstGreetingTemplate = AppSettings.sanitizeHumanGreeting(prefs[Keys.WA_FIRST_GREETING_TEMPLATE]),
             waOwnerBoundaries = prefs[Keys.WA_OWNER_BOUNDARIES]?.takeIf { it.isNotBlank() }
-                ?: "বাসা বা রুম ভাড়া দেওয়া, টাকা ধার দেওয়া, বা অজানা কোনো ইনভেস্টমেন্ট অফার বিনয়ের সাথে সরাসরি না করে দিন।",
+                ?: "বাসা বা রুম ভাড়া দেওয়া, টাকা ধার দেওয়া, বা অজানা কোনো ইনভেস্টমেন্ট অফার হলে আমি ভদ্রভাবে সরাসরি না করে দিই।",
             waOwnerNotesJson = prefs[Keys.WA_OWNER_NOTES_JSON]?.takeIf { it.isNotBlank() } ?: "[]",
             voiceOwnerEmbeddingJson = prefs[Keys.VOICE_OWNER_EMBEDDING] ?: "",
             voiceSampleCount = prefs[Keys.VOICE_SAMPLE_COUNT] ?: 0,
@@ -191,7 +229,12 @@ class SettingsDataStore(private val context: Context) {
             voiceSpokenFeedbackEnabled = prefs[Keys.VOICE_SPOKEN_FEEDBACK] ?: true,
             miniAiEnabled = prefs[Keys.MINI_AI_ENABLED] ?: true,
             miniAiTokenSaverConfidence = prefs[Keys.MINI_AI_CONFIDENCE] ?: 0.78f,
-            backgroundKeepAliveEnabled = prefs[Keys.BACKGROUND_KEEP_ALIVE] ?: true
+            backgroundKeepAliveEnabled = prefs[Keys.BACKGROUND_KEEP_ALIVE] ?: true,
+            updateRepoSlug = com.example.runtime.AppUpdateChecker.normalizeRepoSlug(
+                prefs[Keys.UPDATE_REPO_SLUG] ?: ""
+            ).ifBlank { com.example.runtime.AppUpdateChecker.DEFAULT_REPO_SLUG },
+            autoCheckUpdatesEnabled = prefs[Keys.AUTO_CHECK_UPDATES] ?: true,
+            lastNotifiedVersionCode = prefs[Keys.LAST_NOTIFIED_VERSION_CODE] ?: 0L
         )
     }
 
@@ -270,7 +313,10 @@ class SettingsDataStore(private val context: Context) {
         ownerNotesJson: String? = null
     ) {
         context.dataStore.edit { prefs ->
-            enabled?.let { prefs[Keys.WA_BOT_ENABLED] = it }
+            enabled?.let {
+                prefs[Keys.WA_WEB_ENABLED] = it
+                prefs[Keys.WA_BOT_ENABLED] = it || (prefs[Keys.WA_NOTIFICATION_REPLY_ENABLED] ?: false)
+            }
             defaultAutoReplyDm?.let { prefs[Keys.WA_DEFAULT_AUTO_REPLY_DM] = it }
             defaultAutoReplyGroup?.let { prefs[Keys.WA_DEFAULT_AUTO_REPLY_GROUP] = it }
             globalAntiLink?.let { prefs[Keys.WA_GLOBAL_ANTI_LINK] = it }
@@ -333,5 +379,45 @@ class SettingsDataStore(private val context: Context) {
 
     suspend fun updateBackgroundKeepAlive(enabled: Boolean) {
         context.dataStore.edit { it[Keys.BACKGROUND_KEEP_ALIVE] = enabled }
+    }
+
+    suspend fun setWaWebEnabled(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.WA_WEB_ENABLED] = enabled
+            val notif = prefs[Keys.WA_NOTIFICATION_REPLY_ENABLED] ?: false
+            prefs[Keys.WA_BOT_ENABLED] = enabled || notif
+        }
+    }
+
+    suspend fun setWaNotificationReplyEnabled(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.WA_NOTIFICATION_REPLY_ENABLED] = enabled
+            val web = prefs[Keys.WA_WEB_ENABLED] ?: (prefs[Keys.WA_BOT_ENABLED] ?: false)
+            prefs[Keys.WA_BOT_ENABLED] = web || enabled
+        }
+    }
+
+    suspend fun setVirtualHandsEnabled(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.VIRTUAL_HANDS_ENABLED] = enabled
+        }
+    }
+
+    suspend fun updateRepoConfig(
+        repoSlug: String,
+        autoCheckEnabled: Boolean? = null
+    ) {
+        val normalized = com.example.runtime.AppUpdateChecker.normalizeRepoSlug(repoSlug)
+            .ifBlank { com.example.runtime.AppUpdateChecker.DEFAULT_REPO_SLUG }
+        context.dataStore.edit { prefs ->
+            prefs[Keys.UPDATE_REPO_SLUG] = normalized
+            autoCheckEnabled?.let { prefs[Keys.AUTO_CHECK_UPDATES] = it }
+        }
+    }
+
+    suspend fun markUpdateVersionNotified(versionCode: Long) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.LAST_NOTIFIED_VERSION_CODE] = versionCode
+        }
     }
 }

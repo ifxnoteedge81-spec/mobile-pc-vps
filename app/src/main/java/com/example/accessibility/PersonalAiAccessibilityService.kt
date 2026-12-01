@@ -55,15 +55,18 @@ class PersonalAiAccessibilityService : AccessibilityService() {
             instance = this
             _isConnected.value = true
             _healthState.value = AccessibilityHealthState.CONNECTED
-            com.example.scheduler.AgentForegroundService.startOrRefresh(
-                this,
-                "Virtual Hands Accessibility Active • 24/7 Ready"
-            )
+            if (isVirtualHandsEnabledFlag) {
+                com.example.scheduler.AgentForegroundService.startOrRefresh(
+                    this,
+                    "Virtual Hands Accessibility Active • Ready"
+                )
+            }
         }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         try {
+            if (!isVirtualHandsEnabledFlag) return
             val ev = event ?: return
             val pkg = ev.packageName?.toString()
             if (!pkg.isNullOrBlank()) {
@@ -565,6 +568,21 @@ class PersonalAiAccessibilityService : AccessibilityService() {
 
         @Volatile
         var isAgentBusyFlag: Boolean = false
+
+        @Volatile
+        var isVirtualHandsEnabledFlag: Boolean = false
+
+        private val _isVirtualHandsEnabled = MutableStateFlow(false)
+        val isVirtualHandsEnabled: StateFlow<Boolean> = _isVirtualHandsEnabled.asStateFlow()
+
+        fun setVirtualHandsActive(enabled: Boolean) {
+            isVirtualHandsEnabledFlag = enabled
+            _isVirtualHandsEnabled.value = enabled
+            if (!enabled) {
+                isAgentBusyFlag = false
+                _liveNodes.value = emptyList()
+            }
+        }
 
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()

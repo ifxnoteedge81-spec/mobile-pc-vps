@@ -215,8 +215,11 @@ class WhatsAppWebBridge(
                 wv.loadUrl(WA_WEB_URL)
                 return
             }
-            wv.evaluateJavascript("(function(){ return !!window.__waAndroidBotInstalled; })();") { raw ->
-                if (raw?.trim() != "true") {
+            wv.evaluateJavascript(
+                "(function(){ if(!window.__waAndroidBotInstalled || window.__waBotScriptVer !== 2) return 'MISSING'; window.__waKeepAliveTick && window.__waKeepAliveTick(); return 'OK'; })();"
+            ) { raw ->
+                val clean = raw?.trim()?.trim('"').orEmpty()
+                if (clean != "OK") {
                     observerBootstrapped = false
                     injectObserverScript(wv)
                 }
@@ -415,6 +418,20 @@ class WhatsAppWebBridge(
         evalJs(wv, js) != null
     }
 
+    private fun isSameChatActive(chatName: String): Boolean {
+        val currentActive = _activeChatName.value.trim()
+        if (currentActive.equals(chatName.trim(), ignoreCase = true)) return true
+        return WaAccessGuard.looksLikePhoneTarget(chatName) &&
+            WaAccessGuard.phoneMatches(currentActive, chatName)
+    }
+
+    private suspend fun ensureChatOpen(wv: WebView, chatName: String): Boolean {
+        if (isSameChatActive(chatName)) return true
+        val opened = openChatInternal(wv, chatName)
+        if (opened) delay(360)
+        return opened
+    }
+
     suspend fun sendMessageToChat(
         chatName: String,
         message: String,
@@ -425,41 +442,77 @@ class WhatsAppWebBridge(
             return@withContext Result.failure(IllegalStateException("WhatsApp Web is not linked yet."))
         }
 
-        val currentActive = _activeChatName.value.trim()
-        val samePhone = WaAccessGuard.looksLikePhoneTarget(chatName) &&
-            WaAccessGuard.phoneMatches(currentActive, chatName)
-        if (!currentActive.equals(chatName.trim(), ignoreCase = true) && !samePhone) {
-            val opened = openChatInternal(wv, chatName)
-            if (!opened) {
-                return@withContext Result.failure(IllegalStateException("Could not open chat '$chatName' in WhatsApp Web."))
-            }
-            delay(340)
+        if (!ensureChatOpen(wv, chatName)) {
+            return@withContext Result.failure(IllegalStateException("Could not open chat '$chatName' in WhatsApp Web."))
         }
 
         if (quoteDomMessageId.isNotBlank()) {
             val qEsc = JSONObject.quote(quoteDomMessageId)
             val triggerQuoteJs = """
                 (function() {
-                    const row = document.querySelector('[data-id="' + $qEsc.replace(/"/g, '') + '"]');
+                    const targetId = $qEsc;
+                    const row = Array.from(document.querySelectorAll('#main [data-id]')).find(e => e.getAttribute('data-id') === targetId);
                     if (!row) return 'NO_ROW';
-                    row.dispatchEvent(new MouseEvent('mouseover', {bubbles:true}));
-                    const replyBtn = row.querySelector('[data-icon="reply"], [aria-label*="Reply" i]');
-                    if (replyBtn) { (replyBtn.closest('button,[role=button]') || replyBtn).click(); return 'QUOTED'; }
-                    const chev = row.querySelector('[data-icon="down-context"], [aria-label*="Context menu" i]');
+                    row.scrollIntoView({block:'center'});
+                    const inner = row.querySelector('[data-testid="msg-container"], .focusable-list-item, .copyable-text') || row;
+                    const r = inner.getBoundingClientRect();
+                    const cx = Math.round(r.left + r.width * 0.5);
+                    const cy = Math.round(r.top + r.height * 0.5);
+                    [row, inner].forEach(el => {
+                        el.dispatchEvent(new PointerEvent('pointerover', {bubbles:true, clientX:cx, clientY:cy}));
+                        el.dispatchEvent(new PointerEvent('pointerenter', {bubbles:true, clientX:cx, clientY:cy}));
+                        el.dispatchEvent(new MouseEvent('mouseover', {bubbles:true, clientX:cx, clientY:cy}));
+                        el.dispatchEvent(new MouseEvent('mouseenter', {bubbles:true, clientX:cx, clientY:cy}));
+                        el.dispatchEvent(new MouseEvent('mousemove', {bubbles:true, clientX:cx, clientY:cy}));
+                    });
+                    const replyBtn = row.querySelector('[data-icon*="reply" i], [aria-label*="Reply" i], [title*="Reply" i]');
+                    if (replyBtn) {
+                        (replyBtn.closest('button,[role=button]') || replyBtn).click();
+                        return 'QUOTED_DIRECT';
+                    }
+                    // Reliable native WA Web fallback: double-click message bubble to quote
+                    inner.dispatchEvent(new MouseEvent('dblclick', {bubbles:true, cancelable:true, view:window, clientX:cx, clientY:cy}));
+                    const hasQuoteNow = !!document.querySelector('#main footer [data-testid*="quoted"], #main footer [aria-label*="Cancel reply" i], #main footer [data-icon="x"], #main footer button[aria-label*="Close" i]');
+                    if (hasQuoteNow) return 'QUOTED_DBLCLICK';
+                    const chev = row.querySelector('[data-icon*="down" i], [aria-label*="Context menu" i], [data-testid*="down"]');
                     if (chev) {
                         (chev.closest('button,[role=button]') || chev).click();
-                        setTimeout(() => {
-                            const items = Array.from(document.querySelectorAll('[role=menuitem], [role=button]'));
-                            const rItem = items.find(el => (el.innerText || '').trim().toLowerCase() === 'reply' || (el.innerText || '').trim() === 'উত্তর');
-                            if (rItem) rItem.click();
-                        }, 100);
-                        return 'QUOTED_MENU';
+                        return 'MENU_OPENED';
                     }
-                    return 'NO_BTN';
+                    inner.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, cancelable:true, view:window, clientX:cx, clientY:cy}));
+                    return 'MENU_OPENED';
                 })();
             """.trimIndent()
-            val qRes = evalJs(wv, triggerQuoteJs).orEmpty()
-            if (qRes.contains("QUOTED")) delay(180)
+            val qRes = evalJs(wv, triggerQuoteJs)?.trim('"').orEmpty()
+            if (qRes == "MENU_OPENED") {
+                repeat(7) {
+                    delay(90)
+                    val clicked = evalJs(
+                        wv,
+                        """
+                        (function() {
+                            const items = Array.from(document.querySelectorAll('[role=menuitem], [role=button], li'));
+                            const rItem = items.find(el => {
+                                const t = (el.innerText || el.getAttribute('aria-label') || '').trim().toLowerCase();
+                                return t === 'reply' || t === 'উত্তর' || t.startsWith('reply ');
+                            });
+                            if (rItem) { rItem.click(); return 'QUOTED_MENU'; }
+                            return '';
+                        })();
+                        """.trimIndent()
+                    )?.trim('"').orEmpty()
+                    if (clicked == "QUOTED_MENU") return@repeat
+                }
+            }
+            // Wait briefly and verify quote bar appeared
+            repeat(6) {
+                delay(70)
+                val bar = evalJs(
+                    wv,
+                    "!!document.querySelector('#main footer [data-testid*=\"quoted\"], #main footer [aria-label*=\"Cancel reply\" i], #main footer button[aria-label*=\"Close\" i], #main footer [data-icon=\"x\"]')"
+                )?.trim()
+                if (bar == "true") return@repeat
+            }
         }
 
         val msgEsc = JSONObject.quote(message)
@@ -501,7 +554,7 @@ class WhatsAppWebBridge(
             return@withContext Result.failure(IllegalStateException("WhatsApp Web compose failed: $typeRaw"))
         }
 
-        delay(160)
+        delay(170)
         val clickSendJs = """
             (function() {
                 const sendBtn = document.querySelector('[data-testid="send"], button[aria-label="Send" i], span[data-icon="wds-ic-send-filled"], span[data-icon="send"]');
@@ -539,44 +592,118 @@ class WhatsAppWebBridge(
         if (_linkStatus.value != WaLinkStatus.LINKED) {
             return@withContext Result.failure(IllegalStateException("WhatsApp Web not linked"))
         }
-        if (!_activeChatName.value.equals(chatName, ignoreCase = true)) {
-            openChatInternal(wv, chatName)
-            delay(260)
+        if (!ensureChatOpen(wv, chatName)) {
+            return@withContext Result.failure(IllegalStateException("Chat '$chatName' not found"))
         }
         val idEsc = JSONObject.quote(domMessageId)
         val emojiEsc = JSONObject.quote(emoji)
-        val jsOpen = """
+
+        // Step 1: Trigger hover on the inner message wrapper & open the reaction bar (direct button or context menu)
+        val openState = evalJs(
+            wv,
+            """
             (function() {
-                let row = $idEsc ? document.querySelector('[data-id="' + $idEsc.replace(/"/g, '') + '"]') : null;
+                const targetId = $idEsc;
+                let row = targetId ? Array.from(document.querySelectorAll('#main [data-id]')).find(e => e.getAttribute('data-id') === targetId) : null;
                 if (!row) {
                     const ins = Array.from(document.querySelectorAll('#main .message-in'));
-                    row = ins.length ? ins[ins.length - 1] : null;
+                    row = ins.length ? (ins[ins.length - 1].closest('[data-id]') || ins[ins.length - 1]) : null;
                 }
                 if (!row) return 'NO_ROW';
-                row.dispatchEvent(new MouseEvent('mouseover', {bubbles:true}));
-                const reactBtn = row.querySelector('[data-icon="reactions-menu"], [aria-label*="React" i], [data-testid="reactions-menu"]');
-                if (!reactBtn) return 'NO_REACT_BTN';
-                (reactBtn.closest('button,[role=button]') || reactBtn).click();
-                return 'REACT_OPENED';
+                row.scrollIntoView({block:'center'});
+                const inner = row.querySelector('[data-testid="msg-container"], .focusable-list-item, .copyable-text') || row;
+                const r = inner.getBoundingClientRect();
+                const cx = Math.round(r.left + r.width * 0.5);
+                const cy = Math.round(r.top + r.height * 0.5);
+                [row, inner].forEach(el => {
+                    el.dispatchEvent(new PointerEvent('pointerover', {bubbles:true, clientX:cx, clientY:cy}));
+                    el.dispatchEvent(new PointerEvent('pointerenter', {bubbles:true, clientX:cx, clientY:cy}));
+                    el.dispatchEvent(new MouseEvent('mouseover', {bubbles:true, clientX:cx, clientY:cy}));
+                    el.dispatchEvent(new MouseEvent('mouseenter', {bubbles:true, clientX:cx, clientY:cy}));
+                    el.dispatchEvent(new MouseEvent('mousemove', {bubbles:true, clientX:cx, clientY:cy}));
+                });
+                return 'HOVERED';
             })();
-        """.trimIndent()
-        val opened = evalJs(wv, jsOpen)?.trim('"').orEmpty()
-        if (opened != "REACT_OPENED") {
-            return@withContext Result.failure(IllegalStateException(opened.ifBlank { "React button unavailable" }))
+            """.trimIndent()
+        )?.trim('"').orEmpty()
+        if (openState == "NO_ROW") {
+            return@withContext Result.failure(IllegalStateException("Message row not found for reaction"))
         }
-        delay(200)
-        val jsPick = """
-            (function() {
-                const target = $emojiEsc;
-                const btns = Array.from(document.querySelectorAll('[role=dialog] button, [data-testid*="reaction"] button, [aria-label*="React" i] button, button[aria-label]'));
-                const hit = btns.find(b => (b.innerText || b.getAttribute('aria-label') || '').includes(target));
-                if (hit) { hit.click(); return 'REACTED'; }
-                return 'EMOJI_NOT_FOUND';
-            })();
-        """.trimIndent()
-        val picked = evalJs(wv, jsPick)?.trim('"').orEmpty()
-        return@withContext if (picked == "REACTED") Result.success("Reacted with $emoji")
-        else Result.failure(IllegalStateException(picked.ifBlank { "Emoji not found" }))
+
+        var pickerTriggerClicked = false
+        repeat(6) { attempt ->
+            delay(90)
+            val stepRes = evalJs(
+                wv,
+                """
+                (function() {
+                    const targetId = $idEsc;
+                    let row = targetId ? Array.from(document.querySelectorAll('#main [data-id]')).find(e => e.getAttribute('data-id') === targetId) : null;
+                    if (!row) {
+                        const ins = Array.from(document.querySelectorAll('#main .message-in'));
+                        row = ins.length ? (ins[ins.length - 1].closest('[data-id]') || ins[ins.length - 1]) : null;
+                    }
+                    if (!row) return 'NO_ROW';
+                    const reactBtn = row.querySelector('[data-icon*="reaction" i], [data-icon*="emoji" i], [data-icon*="smiley" i], [aria-label*="React" i], [data-testid="reactions-menu"]');
+                    if (reactBtn) {
+                        (reactBtn.closest('button,[role=button]') || reactBtn).click();
+                        return 'REACT_OPENED';
+                    }
+                    if ($attempt === 2) {
+                        const chev = row.querySelector('[data-icon*="down" i], [aria-label*="Context menu" i]');
+                        if (chev) { (chev.closest('button,[role=button]') || chev).click(); return 'CTX_OPENED'; }
+                        const inner = row.querySelector('[data-testid="msg-container"], .copyable-text') || row;
+                        inner.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, cancelable:true, view:window}));
+                        return 'CTX_OPENED';
+                    }
+                    const menuReact = Array.from(document.querySelectorAll('[role=menuitem], [role=button], li')).find(el => {
+                        const t = (el.innerText || el.getAttribute('aria-label') || '').trim().toLowerCase();
+                        return t === 'react' || t.includes('react to') || t.includes('প্রতিক্রিয়া');
+                    });
+                    if (menuReact) {
+                        menuReact.click();
+                        return 'REACT_OPENED';
+                    }
+                    return 'WAIT';
+                })();
+                """.trimIndent()
+            )?.trim('"').orEmpty()
+            if (stepRes == "REACT_OPENED") {
+                pickerTriggerClicked = true
+                return@repeat
+            }
+        }
+
+        if (!pickerTriggerClicked) {
+            return@withContext Result.failure(IllegalStateException("React button unavailable on current WhatsApp Web DOM"))
+        }
+
+        // Step 2: Poll emoji tray / dialog buttons and click exact emoji
+        repeat(10) {
+            delay(100)
+            val picked = evalJs(
+                wv,
+                """
+                (function() {
+                    const target = $emojiEsc;
+                    const btns = Array.from(document.querySelectorAll('[role=dialog] button, [role=application] button, [data-animate-dropdown-nib] button, [data-testid*="reaction"] button, [aria-label*="React" i] button, button[aria-label]'));
+                    const hit = btns.find(b => {
+                        const txt = b.innerText || '';
+                        const aria = b.getAttribute('aria-label') || '';
+                        const title = b.getAttribute('title') || '';
+                        const imgAlt = b.querySelector('img')?.getAttribute('alt') || '';
+                        return txt.includes(target) || aria.includes(target) || title.includes(target) || imgAlt.includes(target);
+                    });
+                    if (hit) { hit.click(); return 'REACTED'; }
+                    return 'WAIT';
+                })();
+                """.trimIndent()
+            )?.trim('"').orEmpty()
+            if (picked == "REACTED") {
+                return@withContext Result.success("Reacted with $emoji")
+            }
+        }
+        Result.failure(IllegalStateException("Emoji '$emoji' not found in reaction tray"))
     }
 
     suspend fun sendGroupMentionMessage(
@@ -588,52 +715,99 @@ class WhatsAppWebBridge(
         if (_linkStatus.value != WaLinkStatus.LINKED) {
             return@withContext Result.failure(IllegalStateException("WhatsApp Web not linked"))
         }
-        if (!openChatInternal(wv, groupName)) {
+        if (!ensureChatOpen(wv, groupName)) {
             return@withContext Result.failure(IllegalStateException("Group '$groupName' not found"))
         }
-        delay(320)
-        val mentionEsc = JSONObject.quote("@${mentionTarget.trim().removePrefix("@")} ")
-        evalJs(
+        val cleanTarget = mentionTarget.trim().removePrefix("@").trim()
+        // Do NOT include trailing space here: typing "@name" (without trailing space) keeps WA Web mention listbox open
+        val firstToken = cleanTarget.split(Regex("\\s+")).firstOrNull()?.take(18).orEmpty()
+        val mentionTriggerEsc = JSONObject.quote("@$firstToken")
+        val targetLowerEsc = JSONObject.quote(cleanTarget.lowercase())
+        val phoneTailEsc = JSONObject.quote(WaAccessGuard.extractPhoneDigits(cleanTarget).takeLast(8))
+
+        val typedState = evalJs(
             wv,
             """
             (function() {
-                const box = document.querySelector('#main footer [contenteditable="true"][data-tab], #main footer [contenteditable="true"]');
+                const box = document.querySelector('#main footer [contenteditable="true"][data-tab], #main footer [contenteditable="true"], [data-testid="conversation-compose-box-input"]');
                 if (!box) return 'NO_BOX';
                 box.focus();
-                document.execCommand('insertText', false, $mentionEsc);
+                box.dispatchEvent(new InputEvent('beforeinput', {bubbles:true, cancelable:true, inputType:'insertText', data:$mentionTriggerEsc}));
+                document.execCommand('insertText', false, $mentionTriggerEsc);
+                box.dispatchEvent(new KeyboardEvent('keydown', {key:'@', bubbles:true}));
                 return 'TYPED_MENTION';
             })();
             """.trimIndent()
-        )
-        delay(280)
-        evalJs(
-            wv,
-            """
-            (function() {
-                const item = document.querySelector('[data-testid="mention-list"] [role=listitem], [role=listbox] [role=option]');
-                if (item) { item.click(); return 'PICKED'; }
-                return 'NO_PICKER';
-            })();
-            """.trimIndent()
-        )
-        delay(120)
-        val msgEsc = JSONObject.quote(message.trim())
+        )?.trim('"').orEmpty()
+        if (typedState != "TYPED_MENTION") {
+            return@withContext Result.failure(IllegalStateException("Compose box missing for mention"))
+        }
+
+        var mentionPicked = false
+        repeat(8) {
+            delay(120)
+            val pickRes = evalJs(
+                wv,
+                """
+                (function() {
+                    const t = $targetLowerEsc;
+                    const tail = $phoneTailEsc;
+                    const items = Array.from(document.querySelectorAll('[role=listbox] [role=option], [data-testid="mention-list"] [role=listitem], [data-testid*="mention"] [role=button], [role=listbox] [role=listitem]'));
+                    if (!items.length) return 'WAIT';
+                    const hit = items.find(el => {
+                        const txt = (el.innerText || '').toLowerCase();
+                        if (t && txt.includes(t)) return true;
+                        return tail && tail.length >= 6 && txt.replace(/[^0-9]/g, '').includes(tail);
+                    }) || items[0];
+                    hit.click();
+                    return 'PICKED';
+                })();
+                """.trimIndent()
+            )?.trim('"').orEmpty()
+            if (pickRes == "PICKED") {
+                mentionPicked = true
+                return@repeat
+            }
+        }
+
+        if (!mentionPicked) {
+            // Add trailing space so text continues cleanly even if picker did not match
+            evalJs(
+                wv,
+                """
+                (function() {
+                    const box = document.querySelector('#main footer [contenteditable="true"][data-tab], #main footer [contenteditable="true"]');
+                    if (box) { box.focus(); document.execCommand('insertText', false, ' '); }
+                })();
+                """.trimIndent()
+            )
+        }
+        delay(130)
+        val msgEsc = JSONObject.quote(" ${message.trim()}")
         val finalRaw = evalJs(
             wv,
             """
             (function() {
-                const box = document.querySelector('#main footer [contenteditable="true"][data-tab], #main footer [contenteditable="true"]');
+                const box = document.querySelector('#main footer [contenteditable="true"][data-tab], #main footer [contenteditable="true"], [data-testid="conversation-compose-box-input"]');
                 if (!box) return 'NO_BOX';
                 box.focus();
+                box.dispatchEvent(new InputEvent('beforeinput', {bubbles:true, cancelable:true, inputType:'insertText', data:$msgEsc}));
                 document.execCommand('insertText', false, $msgEsc);
-                const sendBtn = document.querySelector('[data-testid="send"], button[aria-label="Send" i], span[data-icon="send"]');
+                const sendBtn = document.querySelector('[data-testid="send"], button[aria-label="Send" i], span[data-icon="wds-ic-send-filled"], span[data-icon="send"]');
                 if (sendBtn) { (sendBtn.closest('button,[role=button]') || sendBtn).click(); return 'SENT'; }
-                return 'NO_SEND';
+                box.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', code:'Enter', keyCode:13, which:13, bubbles:true}));
+                return 'SENT';
             })();
             """.trimIndent()
         )?.trim('"').orEmpty()
-        return@withContext if (finalRaw == "SENT") Result.success("Mentioned $mentionTarget in $groupName")
-        else Result.failure(IllegalStateException("Mention send status: $finalRaw"))
+        return@withContext if (finalRaw == "SENT") {
+            Result.success(
+                if (mentionPicked) "Mentioned $mentionTarget in $groupName"
+                else "Sent @mention text to $mentionTarget in $groupName"
+            )
+        } else {
+            Result.failure(IllegalStateException("Mention send status: $finalRaw"))
+        }
     }
 
     suspend fun kickGroupMember(groupName: String, memberTarget: String): Result<String> = withContext(Dispatchers.Main) {
@@ -641,125 +815,264 @@ class WhatsAppWebBridge(
         if (_linkStatus.value != WaLinkStatus.LINKED) {
             return@withContext Result.failure(IllegalStateException("WhatsApp Web not linked"))
         }
-        if (!openChatInternal(wv, groupName)) {
+        if (!ensureChatOpen(wv, groupName)) {
             return@withContext Result.failure(IllegalStateException("Group '$groupName' not found in WhatsApp Web"))
         }
-        delay(350)
+
+        // Open Group Info panel via header click
         evalJs(
             wv,
             """
             (function() {
-                const hdr = document.querySelector('#main header [role=button], #main header span[title]');
+                const hdr = document.querySelector('#main header [data-testid="conversation-info-header"], #main header [role=button], #main header span[title], #main header');
                 if (hdr) hdr.click();
             })();
             """.trimIndent()
         )
-        delay(450)
-        val targetEsc = JSONObject.quote(memberTarget.trim().lowercase())
+
+        val targetLowerEsc = JSONObject.quote(memberTarget.trim().lowercase())
         val phoneTailEsc = JSONObject.quote(WaAccessGuard.extractPhoneDigits(memberTarget).takeLast(10))
-        val step1 = evalJs(
-            wv,
-            """
-            (function() {
-                const t = $targetEsc;
-                const tail = $phoneTailEsc;
-                const rows = Array.from(document.querySelectorAll('[data-testid="drawer-right"] [role=listitem], [data-testid="drawer-right"] [role=button]'));
-                const hit = rows.find(r => {
-                    const txt = (r.innerText || '').toLowerCase();
-                    if (txt.includes(t)) return true;
-                    return tail.length >= 8 && txt.replace(/[^0-9]/g, '').includes(tail);
-                });
-                if (!hit) return 'MEMBER_NOT_FOUND';
-                hit.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, cancelable:true}));
-                const menuBtn = hit.querySelector('[data-icon="down"], [data-icon="down-context"]');
-                if (menuBtn) menuBtn.click(); else hit.click();
-                return 'MEMBER_CLICKED';
-            })();
-            """.trimIndent()
-        )?.trim('"').orEmpty()
-        if (step1 != "MEMBER_CLICKED") {
-            return@withContext Result.failure(IllegalStateException("গ্রুপ মেম্বার '$memberTarget' খুঁজে পাওয়া যায়নি।"))
+        val searchTermEsc = JSONObject.quote(
+            WaAccessGuard.extractPhoneDigits(memberTarget).takeIf { it.length >= 6 } ?: memberTarget.trim()
+        )
+
+        // Wait for Group Info drawer/aside and expand "View all" or use member search if present
+        var memberClicked = false
+        var attemptedSearch = false
+        repeat(10) { attempt ->
+            delay(160)
+            val res = evalJs(
+                wv,
+                """
+                (function() {
+                    const panel = document.querySelector('[data-testid="drawer-right"], aside, [aria-label*="Group info" i]');
+                    const root = panel || document.body;
+                    if (!$attemptedSearch) {
+                        const viewAll = Array.from(root.querySelectorAll('button, [role=button], span')).find(el => {
+                            const txt = (el.innerText || '').trim().toLowerCase();
+                            return txt.startsWith('view all') || txt.includes('সব দেখুন') || txt.includes('search members');
+                        });
+                        if (viewAll) { viewAll.click(); return 'VIEW_ALL_CLICKED'; }
+                        const searchBox = root.querySelector('input[type="text"], [contenteditable="true"][aria-label*="Search" i]');
+                        if (searchBox) {
+                            searchBox.focus();
+                            document.execCommand('insertText', false, $searchTermEsc);
+                            return 'SEARCH_TYPED';
+                        }
+                    }
+                    const t = $targetLowerEsc;
+                    const tail = $phoneTailEsc;
+                    const rows = Array.from(root.querySelectorAll('[role=listitem], [role=button], [data-testid="cell-frame-container"]'));
+                    const hit = rows.find(r => {
+                        const txt = (r.innerText || '').toLowerCase();
+                        if (!txt || txt.length > 220) return false;
+                        if (t && txt.includes(t)) return true;
+                        return tail.length >= 8 && txt.replace(/[^0-9]/g, '').includes(tail);
+                    });
+                    if (!hit) return 'WAIT';
+                    hit.scrollIntoView({block:'center'});
+                    hit.dispatchEvent(new MouseEvent('mouseover', {bubbles:true}));
+                    hit.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, cancelable:true, view:window}));
+                    const menuBtn = hit.querySelector('[data-icon*="down" i], [aria-label*="menu" i]');
+                    if (menuBtn) (menuBtn.closest('button,[role=button]') || menuBtn).click();
+                    else hit.click();
+                    return 'MEMBER_CLICKED';
+                })();
+                """.trimIndent()
+            )?.trim('"').orEmpty()
+            if (res == "VIEW_ALL_CLICKED" || res == "SEARCH_TYPED") {
+                attemptedSearch = true
+            } else if (res == "MEMBER_CLICKED") {
+                memberClicked = true
+                return@repeat
+            }
         }
-        delay(260)
-        val step2 = evalJs(
-            wv,
-            """
-            (function() {
-                const items = Array.from(document.querySelectorAll('[role=menuitem], [role=button], li'));
-                const rm = items.find(el => {
-                    const txt = (el.innerText || '').trim().toLowerCase();
-                    return txt.startsWith('remove ') || txt === 'remove' || txt.includes('সরান');
-                });
-                if (!rm) return 'NOT_ADMIN_OR_NO_REMOVE';
-                rm.click();
-                setTimeout(() => {
-                    const okBtns = Array.from(document.querySelectorAll('[role=dialog] button'));
+
+        if (!memberClicked) {
+            return@withContext Result.failure(IllegalStateException("গ্রুপ মেম্বার '$memberTarget' গ্রুপ ইনফো লিস্টে খুঁজে পাওয়া যায়নি।"))
+        }
+
+        var removeClicked = false
+        repeat(8) {
+            delay(120)
+            val res = evalJs(
+                wv,
+                """
+                (function() {
+                    const items = Array.from(document.querySelectorAll('[role=menuitem], [role=button], li'));
+                    const rm = items.find(el => {
+                        const txt = (el.innerText || el.getAttribute('aria-label') || '').trim().toLowerCase();
+                        return txt.startsWith('remove ') || txt === 'remove' || txt.includes('সরান');
+                    });
+                    if (!rm) return 'WAIT';
+                    rm.click();
+                    return 'REMOVE_CLICKED';
+                })();
+                """.trimIndent()
+            )?.trim('"').orEmpty()
+            if (res == "REMOVE_CLICKED") {
+                removeClicked = true
+                return@repeat
+            }
+        }
+        if (!removeClicked) {
+            return@withContext Result.failure(IllegalStateException("কিক করা যায়নি: এই অ্যাকাউন্টটি সম্ভবত গ্রুপ অ্যাডমিন নয় অথবা Remove মেনু আসেনি।"))
+        }
+
+        var confirmed = false
+        repeat(10) {
+            delay(120)
+            val res = evalJs(
+                wv,
+                """
+                (function() {
+                    const okBtns = Array.from(document.querySelectorAll('[role=dialog] button, [data-animate-modal-popup] button, button'));
                     const ok = okBtns.find(b => {
                         const t = (b.innerText || '').trim().toLowerCase();
                         return t === 'remove' || t === 'ok' || t === 'সরান';
                     });
-                    if (ok) ok.click();
-                }, 220);
-                return 'REMOVE_TRIGGERED';
-            })();
-            """.trimIndent()
-        )?.trim('"').orEmpty()
-        return@withContext if (step2 == "REMOVE_TRIGGERED") Result.success("Removed '$memberTarget' from '$groupName'")
-        else Result.failure(IllegalStateException("কিক করা যায়নি: বট সম্ভবত গ্রুপ অ্যাডমিন নয় ($step2)।"))
+                    if (ok) { ok.click(); return 'CONFIRMED'; }
+                    return 'WAIT';
+                })();
+                """.trimIndent()
+            )?.trim('"').orEmpty()
+            if (res == "CONFIRMED") {
+                confirmed = true
+                return@repeat
+            }
+        }
+        return@withContext if (confirmed) {
+            Result.success("Removed '$memberTarget' from '$groupName'")
+        } else {
+            Result.failure(IllegalStateException("Remove কমান্ড দেওয়া হয়েছে কিন্তু কনফার্ম বাটন পাওয়া যায়নি।"))
+        }
     }
 
     suspend fun deleteOffendingMessage(chatName: String, domMessageId: String, bodyPreview: String): Result<String> =
         withContext(Dispatchers.Main) {
             val wv = webView ?: return@withContext Result.failure(IllegalStateException("WhatsApp Web unavailable"))
-            if (!_activeChatName.value.equals(chatName, ignoreCase = true)) {
-                openChatInternal(wv, chatName)
-                delay(240)
+            if (_linkStatus.value != WaLinkStatus.LINKED) {
+                return@withContext Result.failure(IllegalStateException("WhatsApp Web not linked"))
+            }
+            if (!ensureChatOpen(wv, chatName)) {
+                return@withContext Result.failure(IllegalStateException("Chat '$chatName' not found for delete"))
             }
             val idEsc = JSONObject.quote(domMessageId)
             val prevEsc = JSONObject.quote(bodyPreview.take(40))
-            val js = """
+
+            // Step 1: Locate target bubble, trigger full hover + open context menu
+            val openMenuRes = evalJs(
+                wv,
+                """
                 (function() {
-                    let target = null;
-                    if ($idEsc) {
-                        target = document.querySelector('[data-id="' + $idEsc.replace(/"/g, '') + '"]');
-                    }
+                    const targetId = $idEsc;
+                    const prev = $prevEsc;
+                    let target = targetId ? Array.from(document.querySelectorAll('#main [data-id]')).find(e => e.getAttribute('data-id') === targetId) : null;
                     if (!target) {
                         const rows = Array.from(document.querySelectorAll('#main [data-id], #main .message-in'));
-                        for (let i = rows.length - 1; i >= Math.max(0, rows.length - 12); i--) {
+                        for (let i = rows.length - 1; i >= Math.max(0, rows.length - 15); i--) {
                             const txt = (rows[i].innerText || '').trim();
-                            if ($prevEsc && txt.includes($prevEsc)) { target = rows[i]; break; }
+                            if (prev && txt.includes(prev)) { target = rows[i].closest('[data-id]') || rows[i]; break; }
                         }
-                        if (!target && rows.length > 0) target = rows[rows.length - 1];
+                        if (!target && rows.length > 0) target = rows[rows.length - 1].closest('[data-id]') || rows[rows.length - 1];
                     }
                     if (!target) return 'TARGET_NOT_FOUND';
-
-                    target.dispatchEvent(new MouseEvent('mouseover', {bubbles:true}));
-                    target.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, cancelable:true, view:window}));
-                    setTimeout(() => {
-                        const chev = target.querySelector('[data-icon="down-context"], [aria-label*="Context menu" i], [data-testid="icon-down-context"]');
-                        if (chev) (chev.closest('button,[role=button]') || chev).click();
-                    }, 90);
-                    setTimeout(() => {
-                        const menuItems = Array.from(document.querySelectorAll('[role=button], li[role=menuitem], div[role=menuitem], span'));
-                        const delItem = menuItems.find(el => {
-                            const t = (el.innerText || '').trim().toLowerCase();
-                            return t === 'delete' || t === 'delete message' || t === 'মুছুন';
-                        });
-                        if (delItem) delItem.click();
-                    }, 240);
-                    setTimeout(() => {
-                        const btns = Array.from(document.querySelectorAll('button, [role=button]'));
-                        const delEveryone = btns.find(b => (b.innerText || '').trim().toLowerCase().includes('delete for everyone'));
-                        const delMe = btns.find(b => (b.innerText || '').trim().toLowerCase().includes('delete for me'));
-                        const finalBtn = delEveryone || delMe;
-                        if (finalBtn) finalBtn.click();
-                    }, 430);
-                    return 'DELETE_DISPATCHED';
+                    target.scrollIntoView({block:'center'});
+                    const inner = target.querySelector('[data-testid="msg-container"], .focusable-list-item, .copyable-text') || target;
+                    const r = inner.getBoundingClientRect();
+                    const cx = Math.round(r.left + r.width * 0.5);
+                    const cy = Math.round(r.top + r.height * 0.5);
+                    [target, inner].forEach(el => {
+                        el.dispatchEvent(new PointerEvent('pointerover', {bubbles:true, clientX:cx, clientY:cy}));
+                        el.dispatchEvent(new PointerEvent('pointerenter', {bubbles:true, clientX:cx, clientY:cy}));
+                        el.dispatchEvent(new MouseEvent('mouseover', {bubbles:true, clientX:cx, clientY:cy}));
+                        el.dispatchEvent(new MouseEvent('mouseenter', {bubbles:true, clientX:cx, clientY:cy}));
+                    });
+                    const chev = target.querySelector('[data-icon*="down" i], [aria-label*="Context menu" i], [data-testid*="down"]');
+                    if (chev) {
+                        (chev.closest('button,[role=button]') || chev).click();
+                        return 'MENU_CLICKED';
+                    }
+                    inner.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, cancelable:true, view:window, clientX:cx, clientY:cy}));
+                    return 'MENU_CTX';
                 })();
-            """.trimIndent()
-            val out = evalJs(wv, js)?.trim('"').orEmpty()
-            if (out == "DELETE_DISPATCHED") Result.success("Auto-deleted offending message")
-            else Result.failure(IllegalStateException(out.ifBlank { "Delete failed" }))
+                """.trimIndent()
+            )?.trim('"').orEmpty()
+            if (openMenuRes == "TARGET_NOT_FOUND") {
+                return@withContext Result.failure(IllegalStateException("Offending message not found in DOM"))
+            }
+
+            // Step 2: Poll for Delete menu item (and retry chevron click once if needed)
+            var deleteItemClicked = false
+            repeat(10) { attempt ->
+                delay(100)
+                val res = evalJs(
+                    wv,
+                    """
+                    (function() {
+                        if ($attempt === 2) {
+                            const targetId = $idEsc;
+                            const row = targetId ? Array.from(document.querySelectorAll('#main [data-id]')).find(e => e.getAttribute('data-id') === targetId) : null;
+                            const chev = row ? row.querySelector('[data-icon*="down" i], [aria-label*="Context menu" i]') : null;
+                            if (chev) (chev.closest('button,[role=button]') || chev).click();
+                        }
+                        const menuItems = Array.from(document.querySelectorAll('[role=menuitem], [role=button], li[role=menuitem], div[role=menuitem]'));
+                        const delItem = menuItems.find(el => {
+                            const t = (el.innerText || el.getAttribute('aria-label') || '').trim().toLowerCase();
+                            return t === 'delete' || t === 'delete message' || t === 'মুছুন' || t === 'মেসেজ মুছুন';
+                        });
+                        if (delItem) { delItem.click(); return 'DEL_ITEM_CLICKED'; }
+                        return 'WAIT';
+                    })();
+                    """.trimIndent()
+                )?.trim('"').orEmpty()
+                if (res == "DEL_ITEM_CLICKED") {
+                    deleteItemClicked = true
+                    return@repeat
+                }
+            }
+            if (!deleteItemClicked) {
+                return@withContext Result.failure(IllegalStateException("Delete menu item did not open"))
+            }
+
+            // Step 3: Poll confirmation modal ("Delete for everyone" priority, then "Delete for me")
+            var confirmedKind = ""
+            repeat(12) {
+                delay(100)
+                val res = evalJs(
+                    wv,
+                    """
+                    (function() {
+                        const btns = Array.from(document.querySelectorAll('[role=dialog] button, [data-animate-modal-popup] button, button, [role=button]'));
+                        const delEveryone = btns.find(b => {
+                            const t = (b.innerText || '').trim().toLowerCase();
+                            return t.includes('delete for everyone') || t.includes('সবার জন্য মুছুন');
+                        });
+                        const delMe = btns.find(b => {
+                            const t = (b.innerText || '').trim().toLowerCase();
+                            return t.includes('delete for me') || t.includes('আমার জন্য মুছুন');
+                        });
+                        const delSimple = btns.find(b => {
+                            const t = (b.innerText || '').trim().toLowerCase();
+                            return t === 'delete' || t === 'মুছুন';
+                        });
+                        if (delEveryone) { delEveryone.click(); return 'DELETED_FOR_EVERYONE'; }
+                        if (delMe) { delMe.click(); return 'DELETED_FOR_ME'; }
+                        if (delSimple) { delSimple.click(); return 'DELETED_CONFIRM'; }
+                        return 'WAIT';
+                    })();
+                    """.trimIndent()
+                )?.trim('"').orEmpty()
+                if (res.startsWith("DELETED_")) {
+                    confirmedKind = res
+                    return@repeat
+                }
+            }
+            if (confirmedKind.isNotBlank()) {
+                Result.success("Auto-deleted offending message ($confirmedKind)")
+            } else {
+                Result.failure(IllegalStateException("Delete confirmation button did not appear"))
+            }
         }
 
     private suspend fun openChatInternal(wv: WebView, chatName: String): Boolean {
@@ -876,9 +1189,11 @@ class WhatsAppWebBridge(
         observerBootstrapped = true
         val script = """
             (function() {
-                if (window.__waAndroidBotInstalled) return;
+                if (window.__waAndroidBotInstalled && window.__waBotScriptVer === 2) return;
                 window.__waAndroidBotInstalled = true;
+                window.__waBotScriptVer = 2;
                 const seenMsgKeys = new Set();
+                const lastPreviewByChat = {};
                 let lastOwnerPhoneSent = '';
 
                 function detectSelfPhone() {
@@ -892,11 +1207,29 @@ class WhatsAppWebBridge(
                     } catch(e) {}
                 }
 
+                function isSelfChatName(name) {
+                    const lower = (name || '').toLowerCase();
+                    if (!lower) return false;
+                    if (lower === 'you' || lower.includes('message yourself') || lower.includes('(you)')) return true;
+                    const tail = lastOwnerPhoneSent && lastOwnerPhoneSent.length >= 8 ? lastOwnerPhoneSent.slice(-8) : '';
+                    const digits = lower.replace(/[^0-9]/g, '');
+                    return !!(tail && digits.includes(tail));
+                }
+
+                function looksLikeCommandOrCopilot(preview) {
+                    const p = (preview || '').trim();
+                    if (!p) return false;
+                    if (p.startsWith('.')) return true;
+                    const lower = p.toLowerCase();
+                    return lower.includes('অটো') || lower.includes('antilink') || lower.includes('অ্যান্টি') ||
+                        lower.includes('স্ট্যাটাস') || lower.includes('টেকওভার') || lower.includes('নোট');
+                }
+
                 function checkLoginState() {
                     const pane = document.querySelector('#pane-side');
                     if (pane) {
                         detectSelfPhone();
-                        window.AndroidWaBridge.onLinkStatus('LINKED', 'WhatsApp Web Linked & Monitoring Live');
+                        window.AndroidWaBridge.onLinkStatus('LINKED', 'WhatsApp Web Linked & Monitoring 24/7');
                         window.__waSyncChats();
                         return true;
                     }
@@ -945,8 +1278,16 @@ class WhatsAppWebBridge(
                         const preview = (previewEl?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 100);
                         const colonInPreview = preview.includes(': ') && !preview.startsWith('http');
                         const isGroup = hasGroupIcon || colonInPreview;
+                        const prevPreview = lastPreviewByChat[name];
+                        lastPreviewByChat[name] = preview;
+
                         chats.push({ name, unread, isGroup, preview });
-                        if (unread > 0) {
+                        const selfPreviewChanged = prevPreview !== undefined &&
+                            prevPreview !== preview &&
+                            isSelfChatName(name) &&
+                            looksLikeCommandOrCopilot(preview);
+
+                        if (unread > 0 || selfPreviewChanged) {
                             window.__waPendingUnreadChats[name.toLowerCase()] = Date.now();
                             const digits = name.replace(/[^0-9]/g, '');
                             if (digits.length >= 8) window.__waPendingUnreadChats[digits.slice(-10)] = Date.now();
@@ -972,6 +1313,7 @@ class WhatsAppWebBridge(
                     const msgs = [...inMsgs, ...outMsgs];
                     const wasPrimed = !!window.__waActiveChatPrimed[headerTitle];
                     const pendingUnread = consumePendingUnreadFlag(headerTitle);
+                    const isSelfHeader = isSelfChatName(headerTitle);
 
                     const contextRows = Array.from(document.querySelectorAll('#main .message-in, #main .message-out')).slice(-10).map(r => {
                         const out = r.classList.contains('message-out');
@@ -980,6 +1322,7 @@ class WhatsAppWebBridge(
                     }).filter(x => x.length > 5);
 
                     const latestInNode = inMsgs.length > 0 ? inMsgs[inMsgs.length - 1] : null;
+                    const latestOutNode = outMsgs.length > 0 ? outMsgs[outMsgs.length - 1] : null;
                     msgs.forEach(m => {
                         const isOut = m.classList.contains('message-out');
                         const rowWrap = m.closest('[data-id]') || m;
@@ -995,6 +1338,8 @@ class WhatsAppWebBridge(
                             if (authorEl) sender = (authorEl.innerText || '').trim();
                             else if (prePlain.includes('] ')) sender = prePlain.split('] ')[1].replace(/:$/, '').trim() || headerTitle;
                         }
+                        const senderBadgeText = Array.from(m.querySelectorAll('span')).map(s => (s.innerText || '').trim().toLowerCase())
+                            .some(t => t === 'admin' || t === 'group admin' || t === 'অ্যাডমিন');
 
                         const isSticker = !!m.querySelector('[data-testid="sticker"], img[alt*="sticker" i], canvas[aria-label*="sticker" i]');
                         const imgEl = m.querySelector('img[src]');
@@ -1028,7 +1373,10 @@ class WhatsAppWebBridge(
                             seenMsgKeys.delete(first);
                         }
 
-                        const allowUnprimedUnread = !wasPrimed && pendingUnread && !isOut && m === latestInNode;
+                        const allowUnprimedUnread = !wasPrimed && (
+                            (pendingUnread && !isOut && m === latestInNode) ||
+                            ((isSelfHeader || pendingUnread) && isOut && m === latestOutNode && looksLikeCommandOrCopilot(body))
+                        );
                         if (!wasPrimed && !allowUnprimedUnread) return;
 
                         window.AndroidWaBridge.onIncomingDomMessage(JSON.stringify({
@@ -1049,23 +1397,32 @@ class WhatsAppWebBridge(
                             quotedText: quotedText,
                             isMentioningMe: mentionHitsOwner,
                             isQuotingMe: !!quotedText,
+                            senderIsAdmin: senderBadgeText,
                             context: contextRows
                         }));
                     });
                     window.__waActiveChatPrimed[headerTitle] = true;
                 }
 
-                window.__waActiveChatPrimed = {};
+                window.__waActiveChatPrimed = window.__waActiveChatPrimed || {};
                 window.__waScanActiveNow = scanActiveMessages;
-                const obs = new MutationObserver(() => {
+                window.__waKeepAliveTick = function() {
+                    window.__waLastPulseAt = Date.now();
                     checkLoginState();
                     scanActiveMessages();
-                });
-                obs.observe(document.body, { childList: true, subtree: true });
-                setInterval(() => {
-                    checkLoginState();
-                    scanActiveMessages();
-                }, 1500);
+                };
+                if (!window.__waObserverAttached) {
+                    window.__waObserverAttached = true;
+                    const obs = new MutationObserver(() => {
+                        checkLoginState();
+                        scanActiveMessages();
+                    });
+                    obs.observe(document.body, { childList: true, subtree: true });
+                    setInterval(() => {
+                        checkLoginState();
+                        scanActiveMessages();
+                    }, 1500);
+                }
                 checkLoginState();
             })();
         """.trimIndent()
@@ -1167,6 +1524,7 @@ class WhatsAppWebBridge(
                         mediaHeight = obj.optInt("mediaHeight", 0),
                         stickerEmojiOrExif = obj.optString("stickerExif", ""),
                         quotedText = obj.optString("quotedText", ""),
+                        senderIsAdmin = obj.optBoolean("senderIsAdmin", false),
                         remoteJidHint = domId
                     )
                 )

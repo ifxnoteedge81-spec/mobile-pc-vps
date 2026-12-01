@@ -190,13 +190,16 @@ class WhatsAppBotEngine(
         scope.launch(Dispatchers.IO) {
             runCatching {
                 val settings = settingsStore.settings.first()
-                if (!settings.waBotEnabled) return@runCatching
+                if (!settings.waWebEnabled) return@runCatching
                 val chatKey = WaChatKeyHelper.normalize(chatName, isGroup)
                 val chat = findMatchingChatRecord(chatName, isGroup)
-                val isOwnerChat = !isGroup && WaAccessGuard.phoneMatches(
-                    chatName,
-                    settings.waOwnerPhone.ifBlank { webBridge.detectedOwnerPhone.value }
-                )
+                val isOwnerChat = !isGroup && (
+                    WaAccessGuard.phoneMatches(
+                        chatName,
+                        settings.waOwnerPhone.ifBlank { webBridge.detectedOwnerPhone.value }
+                    ) || chatName.equals("You", ignoreCase = true) ||
+                        chatName.contains("Message Yourself", ignoreCase = true)
+                    )
                 val autoReplyAllowed = WaReplyPolicy.shouldAutoReply(
                     whitelistOnlyMode = settings.waWhitelistOnlyMode,
                     chatAutoReplyEnabled = chat?.autoReplyEnabled ?: false,
@@ -204,14 +207,10 @@ class WhatsAppBotEngine(
                     defaultAutoReplyDm = settings.waDefaultAutoReplyDm,
                     defaultAutoReplyGroup = settings.waDefaultAutoReplyGroup
                 )
-                val moderationActive = if (settings.waWhitelistOnlyMode) {
-                    chat != null && (chat.antiLinkEnabled || chat.antiStickerEnabled || chat.antiForwardEnabled)
-                } else {
-                    (chat?.antiLinkEnabled ?: false) ||
-                        (chat?.antiStickerEnabled ?: false) ||
-                        (chat?.antiForwardEnabled ?: false) ||
-                        (isGroup && (settings.waGlobalAntiLink || settings.waGlobalAntiSticker || settings.waGlobalAntiForward))
-                }
+                val moderationActive = (chat?.antiLinkEnabled ?: false) ||
+                    (chat?.antiStickerEnabled ?: false) ||
+                    (chat?.antiForwardEnabled ?: false) ||
+                    (isGroup && (settings.waGlobalAntiLink || settings.waGlobalAntiSticker || settings.waGlobalAntiForward))
                 if (!(isOwnerChat || autoReplyAllowed || moderationActive)) return@runCatching
 
                 val now = System.currentTimeMillis()
@@ -234,7 +233,11 @@ class WhatsAppBotEngine(
 
     fun onIncomingNotification(message: WaIncomingMessage) {
         scope.launch(Dispatchers.IO) {
-            runCatching { processIncomingMessage(message) }
+            runCatching {
+                val settings = settingsStore.settings.first()
+                if (!settings.waNotificationReplyEnabled) return@runCatching
+                processIncomingMessage(message)
+            }
         }
     }
 
@@ -388,7 +391,12 @@ class WhatsAppBotEngine(
 
             seedContextLinesIfFresh(chat.chatKey, message, bodyClean, startedAt)
 
-            if (!settings.waBotEnabled) return
+            val channelEnabled = if (message.sourceChannel == "NOTIFICATION") {
+                settings.waNotificationReplyEnabled
+            } else {
+                settings.waWebEnabled
+            }
+            if (!channelEnabled) return
 
             // 7. Strict Owner-Only Dot Commands (`.ping`, `.ai`, `.gemini`, `.autoreply`, `.antilink`, `.groupai`, `.cmd`)
             if (parsedCmd != null) {
@@ -403,14 +411,14 @@ class WhatsAppBotEngine(
                     )
                     return
                 }
-                handleInChatCommand(parsedCmd, chat, message, settings, dhaka, startedAt)
+                handleInChatCommand(parsedCmd, chat, message, isSelfChat, settings, dhaka, startedAt)
                 return
             }
 
             if (message.isFromMe) return
 
-            // 8. Group Anti-Link / Anti-Sticker / Anti-Forward Moderation (before AI)
-            val allowGroupGlobals = !settings.waWhitelistOnlyMode && message.isGroup
+            // 8. Group Anti-Link / Anti-Sticker / Anti-Forward Moderation (works globally for groups even in Whitelist mode)
+            val allowGroupGlobals = message.isGroup
             val antiLinkActive = chat.antiLinkEnabled || (allowGroupGlobals && settings.waGlobalAntiLink)
             val antiStickerActive = chat.antiStickerEnabled || (allowGroupGlobals && settings.waGlobalAntiSticker)
             val antiForwardActive = chat.antiForwardEnabled || (allowGroupGlobals && settings.waGlobalAntiForward)
@@ -893,7 +901,7 @@ class WhatsAppBotEngine(
 
     private suspend fun handleIncomingStory(message: WaIncomingMessage, startedAt: Long) {
         val settings = settingsStore.settings.first()
-        if (!settings.waBotEnabled) return
+        if (!settings.waWebEnabled && !settings.waNotificationReplyEnabled) return
         val poster = message.posterJidOrName.ifBlank { message.senderName }.trim()
         if (poster.isBlank()) return
 
@@ -931,7 +939,7 @@ class WhatsAppBotEngine(
             val res = aiRouter.complete(
                 settings = settings,
                 complexity = TaskComplexity.SIMPLE,
-                systemPrompt = "Reply naturally in 1 very short Bangla/English line to $poster's WhatsApp Story (${analysis.summary}). Extra rule: $customNote",
+                systemPrompt = "Reply naturally in 1st-person ('আমি') as one very short casual Bangla/English line to $poster's WhatsApp Story (${analysis.summary}). Never say 'স্যার' or act like an assistant. Extra rule: $customNote",
                 messages = listOf(AiMessage("user", message.body.ifBlank { analysis.summary })),
                 tools = emptyList(),
                 fastMode = true
@@ -977,8 +985,10 @@ class WhatsAppBotEngine(
                 val totalMb = memInfo.totalMem / (1024L * 1024L)
                 """
                 📊 *System & Bot Live Report*
-                • WA Web: ${webBridge.linkStatus.value.label}
-                • BG Notification: ${if (_state.value.notificationAccessGranted) "Active" else "Off"}
+                • WA Web 24/7: ${if (settings.waWebEnabled) "ON" else "OFF"} (${webBridge.linkStatus.value.label})
+                • Notif Quick-Reply: ${if (settings.waNotificationReplyEnabled) "ON" else "OFF"} (Listener=${if (_state.value.notificationAccessGranted) "Granted" else "Off"})
+                • Virtual Hands: ${if (settings.virtualHandsEnabled) "ON" else "OFF"}
+                • Global Anti-Link: ${if (settings.waGlobalAntiLink) "ON" else "OFF"}
                 • Dhaka Clock: ${dhaka.weekdayShort} ${dhaka.timeLabel} (${dhaka.phase.label})
                 • Free RAM: ${availMb}MB / ${totalMb}MB
                 • Daily Replies: ${dailyReplyCounter.get()} / ${settings.waDailyReplyLimit}
@@ -988,12 +998,12 @@ class WhatsAppBotEngine(
                 """.trimIndent()
             }
             is WaSelfChatCommand.SetAutoReply -> {
+                settingsStore.setWaWebEnabled(cmd.enable || settings.waWebEnabled)
                 settingsStore.updateWhatsAppBotConfig(
-                    enabled = cmd.enable || settings.waBotEnabled,
                     defaultAutoReplyDm = cmd.enable,
                     whitelistOnlyMode = !cmd.enable
                 )
-                if (cmd.enable) "✅ সব DM-এ অটো-রিপ্লাই চালু হয়েছে (Owner Lock নিরাপদ)।" else "⏸️ গ্লোবাল অটো-রিপ্লাই অফ করা হয়েছে (Whitelist মোড)।"
+                if (cmd.enable) "✅ সব DM-এ গ্লোবাল অটো-রিপ্লাই চালু হয়েছে।" else "⏸️ গ্লোবাল অটো-রিপ্লাই অফ করা হয়েছে (Whitelist মোড)।"
             }
             is WaSelfChatCommand.SetGroupAi -> {
                 settingsStore.updateWhatsAppBotConfig(groupAiEnabled = cmd.enable)
@@ -1083,7 +1093,7 @@ class WhatsAppBotEngine(
                     val res = aiRouter.complete(
                         settings = settings,
                         complexity = TaskComplexity.SIMPLE,
-                        systemPrompt = "Write one natural, ready-to-send WhatsApp message in Bangla/English based on the user's request. Return ONLY the message text.",
+                        systemPrompt = "Write one natural, ready-to-send 1st-person ('আমি') WhatsApp message in Bangla/English based on the request. Return ONLY the message text.",
                         messages = listOf(AiMessage("user", cmd.topic)),
                         tools = emptyList(),
                         fastMode = true
@@ -1150,6 +1160,7 @@ class WhatsAppBotEngine(
         cmd: WaCommandAction,
         chat: WhatsAppChatEntity,
         message: WaIncomingMessage,
+        isSelfChat: Boolean,
         settings: AppSettings,
         dhaka: WaDhakaClockSnapshot,
         startedAt: Long
@@ -1157,28 +1168,73 @@ class WhatsAppBotEngine(
         val replyText: String = when (cmd) {
             is WaCommandAction.ToggleAntiLink -> {
                 if (cmd.queryOnly) {
-                    "🛡️ Anti-Link বর্তমানে ${if (chat.antiLinkEnabled) "ON" else "OFF"} আছে।"
+                    if (isSelfChat) {
+                        "🛡️ Global Anti-Link বর্তমানে ${if (settings.waGlobalAntiLink) "ON" else "OFF"} আছে।"
+                    } else {
+                        "🛡️ Anti-Link বর্তমানে ${if (chat.antiLinkEnabled) "ON" else "OFF"} আছে।"
+                    }
                 } else {
-                    repository.upsertWhatsAppChat(chat.copy(antiLinkEnabled = cmd.enable))
-                    if (cmd.enable) "✅ Anti-Link চালু হয়েছে — এই চ্যাটে লিংক দিলে অটো-ডিলিট হবে।"
-                    else "⚪ Anti-Link বন্ধ করা হয়েছে।"
+                    if (isSelfChat) {
+                        settingsStore.updateWhatsAppBotConfig(globalAntiLink = cmd.enable)
+                        repository.getAllWhatsAppChatsSnapshot()
+                            .filter { it.isGroup }
+                            .forEach { grp -> repository.upsertWhatsAppChat(grp.copy(antiLinkEnabled = cmd.enable)) }
+                        if (cmd.enable) "✅ সব গ্রুপে Global Anti-Link Delete চালু হয়েছে — লিংক দিলেই ডিলিট হবে।"
+                        else "⚪ সব গ্রুপে Global Anti-Link বন্ধ করা হয়েছে।"
+                    } else {
+                        repository.upsertWhatsAppChat(chat.copy(antiLinkEnabled = cmd.enable))
+                        if (cmd.enable) "✅ '${chat.displayName}' চ্যাটে Anti-Link চালু হয়েছে — লিংক দিলে অটো-ডিলিট হবে।"
+                        else "⚪ Anti-Link বন্ধ করা হয়েছে।"
+                    }
                 }
             }
             is WaCommandAction.ToggleAntiSticker -> {
-                repository.upsertWhatsAppChat(chat.copy(antiStickerEnabled = cmd.enable))
-                if (cmd.enable) "✅ Anti-Sticker চালু হয়েছে।" else "⚪ Anti-Sticker বন্ধ করা হয়েছে।"
+                if (isSelfChat) {
+                    settingsStore.updateWhatsAppBotConfig(globalAntiSticker = cmd.enable)
+                    repository.getAllWhatsAppChatsSnapshot()
+                        .filter { it.isGroup }
+                        .forEach { grp -> repository.upsertWhatsAppChat(grp.copy(antiStickerEnabled = cmd.enable)) }
+                    if (cmd.enable) "✅ সব গ্রুপে Global Anti-Sticker চালু হয়েছে।"
+                    else "⚪ সব গ্রুপে Global Anti-Sticker বন্ধ করা হয়েছে।"
+                } else {
+                    repository.upsertWhatsAppChat(chat.copy(antiStickerEnabled = cmd.enable))
+                    if (cmd.enable) "✅ Anti-Sticker চালু হয়েছে।" else "⚪ Anti-Sticker বন্ধ করা হয়েছে।"
+                }
             }
             is WaCommandAction.ToggleAntiForward -> {
-                repository.upsertWhatsAppChat(chat.copy(antiForwardEnabled = cmd.enable))
-                if (cmd.enable) "✅ Anti-Forward চালু হয়েছে।" else "⚪ Anti-Forward বন্ধ করা হয়েছে।"
+                if (isSelfChat) {
+                    settingsStore.updateWhatsAppBotConfig(globalAntiForward = cmd.enable)
+                    repository.getAllWhatsAppChatsSnapshot()
+                        .filter { it.isGroup }
+                        .forEach { grp -> repository.upsertWhatsAppChat(grp.copy(antiForwardEnabled = cmd.enable)) }
+                    if (cmd.enable) "✅ সব গ্রুপে Global Anti-Forward চালু হয়েছে।"
+                    else "⚪ সব গ্রুপে Global Anti-Forward বন্ধ করা হয়েছে।"
+                } else {
+                    repository.upsertWhatsAppChat(chat.copy(antiForwardEnabled = cmd.enable))
+                    if (cmd.enable) "✅ Anti-Forward চালু হয়েছে।" else "⚪ Anti-Forward বন্ধ করা হয়েছে।"
+                }
             }
             is WaCommandAction.ToggleAutoReply -> {
                 if (cmd.queryOnly) {
-                    "🤖 '${chat.displayName}' Auto-Reply বর্তমানে ${if (chat.autoReplyEnabled) "ON" else "OFF"}।"
+                    if (isSelfChat) {
+                        "🤖 Global Auto-Reply: DM=${if (!settings.waWhitelistOnlyMode && settings.waDefaultAutoReplyDm) "All DMs ON" else "Whitelist"}, Group=${if (settings.waDefaultAutoReplyGroup) "ON" else "OFF"}।"
+                    } else {
+                        "🤖 '${chat.displayName}' Auto-Reply বর্তমানে ${if (chat.autoReplyEnabled) "ON" else "OFF"}।"
+                    }
                 } else {
-                    repository.upsertWhatsAppChat(chat.copy(autoReplyEnabled = cmd.enable))
-                    if (cmd.enable) "✅ '${chat.displayName}'-এ AI অটো-রিপ্লাই চালু হয়েছে।"
-                    else "⏸️ '${chat.displayName}'-এ অটো-রিপ্লাই বন্ধ করা হয়েছে।"
+                    if (isSelfChat) {
+                        settingsStore.setWaWebEnabled(cmd.enable || settings.waWebEnabled)
+                        settingsStore.updateWhatsAppBotConfig(
+                            defaultAutoReplyDm = cmd.enable,
+                            whitelistOnlyMode = !cmd.enable
+                        )
+                        if (cmd.enable) "✅ সব DM-এ Global অটো-রিপ্লাই চালু হয়েছে!"
+                        else "⏸️ Global অটো-রিপ্লাই বন্ধ করা হয়েছে (শুধু Whitelist মোড)।"
+                    } else {
+                        repository.upsertWhatsAppChat(chat.copy(autoReplyEnabled = cmd.enable))
+                        if (cmd.enable) "✅ '${chat.displayName}'-এ AI অটো-রিপ্লাই চালু হয়েছে।"
+                        else "⏸️ '${chat.displayName}'-এ অটো-রিপ্লাই বন্ধ করা হয়েছে।"
+                    }
                 }
             }
             is WaCommandAction.ToggleGroupAi -> {
@@ -1208,9 +1264,9 @@ class WhatsAppBotEngine(
             is WaCommandAction.ShowStatus -> {
                 """
                 📊 *${chat.displayName}* Status:
-                • Auto-Reply: ${if (chat.autoReplyEnabled) "ON" else "OFF"} | Policy: ${chat.contactPolicy}
-                • Group AI Mode: ${chat.groupAiMode} | Whitelist: ${if (settings.waWhitelistOnlyMode) "STRICT" else "OPEN"}
-                • Anti-Link: ${if (chat.antiLinkEnabled) "ON" else "OFF"} | Anti-Sticker: ${if (chat.antiStickerEnabled) "ON" else "OFF"}
+                • WA Web 24/7: ${if (settings.waWebEnabled) "ON" else "OFF"} | Notif Reply: ${if (settings.waNotificationReplyEnabled) "ON" else "OFF"} | Virtual Hands: ${if (settings.virtualHandsEnabled) "ON" else "OFF"}
+                • Global Auto-Reply: ${if (!settings.waWhitelistOnlyMode && settings.waDefaultAutoReplyDm) "ALL DMs ON" else "Whitelist"} | Chat Reply: ${if (chat.autoReplyEnabled) "ON" else "OFF"}
+                • Group Anti-Link: ${if (settings.waGlobalAntiLink || chat.antiLinkEnabled) "ON" else "OFF"} | Group AI: ${if (settings.waGroupAiEnabled) "ON (${settings.waGroupAiMode})" else "OFF"}
                 • Daily Replies: ${dailyReplyCounter.get()}/${settings.waDailyReplyLimit} | Tone: ${settings.waTone}
                 • AI Brain: ${aiRouter.getActiveLabel(settings)}
                 """.trimIndent()
@@ -1365,7 +1421,7 @@ class WhatsAppBotEngine(
             val history = repository.getRecentWhatsAppMessages(chat.chatKey, limit = 10)
             val convo = history.map {
                 AiMessage(if (it.isFromMe) "assistant" else "user", "${it.senderName}: ${it.body}")
-            } + AiMessage("user", "Write a warm, natural human WhatsApp message for this goal (reply ONLY with the message text): $messageOrPrompt")
+            } + AiMessage("user", "Write one natural 1st-person ('আমি') WhatsApp message from me for this goal (reply ONLY with the message text, never say 'স্যার'): $messageOrPrompt")
             val aiRes = aiRouter.complete(
                 settings = settings,
                 complexity = TaskComplexity.SIMPLE,
@@ -1651,9 +1707,9 @@ class WhatsAppBotEngine(
                 displayName = cleanName,
                 isGroup = isGroup,
                 autoReplyEnabled = if (whitelistOnly) false else if (isGroup) settings.waDefaultAutoReplyGroup else settings.waDefaultAutoReplyDm,
-                antiLinkEnabled = if (whitelistOnly) false else isGroup && settings.waGlobalAntiLink,
-                antiStickerEnabled = if (whitelistOnly) false else isGroup && settings.waGlobalAntiSticker,
-                antiForwardEnabled = if (whitelistOnly) false else isGroup && settings.waGlobalAntiForward,
+                antiLinkEnabled = isGroup && settings.waGlobalAntiLink,
+                antiStickerEnabled = isGroup && settings.waGlobalAntiSticker,
+                antiForwardEnabled = isGroup && settings.waGlobalAntiForward,
                 commandsEnabled = !settings.waOwnerOnlyCommands,
                 lastMessagePreview = preview.take(100),
                 lastMessageAt = System.currentTimeMillis(),

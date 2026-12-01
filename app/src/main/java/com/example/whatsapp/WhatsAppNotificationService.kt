@@ -36,10 +36,12 @@ class WhatsAppNotificationService : NotificationListenerService() {
             _isConnected.value = true
             val app = application as? PersonalAiApplication
             app?.container?.whatsAppBotEngine?.refreshNotificationStatus()
-            com.example.scheduler.AgentForegroundService.startOrRefresh(
-                this,
-                "WhatsApp AI Bot Background Listener Active"
-            )
+            if (isNotificationReplyEnabledFlag) {
+                com.example.scheduler.AgentForegroundService.startOrRefresh(
+                    this,
+                    "WhatsApp Notification Quick-Reply Active"
+                )
+            }
         }
     }
 
@@ -54,6 +56,7 @@ class WhatsAppNotificationService : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         runCatching {
+            if (!isNotificationReplyEnabledFlag) return
             val notif = sbn?.notification ?: return
             val pkg = sbn.packageName?.lowercase().orEmpty()
             if (pkg != WHATSAPP_PKG && pkg != WHATSAPP_BUSINESS_PKG) return
@@ -177,6 +180,9 @@ class WhatsAppNotificationService : NotificationListenerService() {
 
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+
+        @Volatile
+        var isNotificationReplyEnabledFlag: Boolean = false
 
         private val quickReplyHandles = ConcurrentHashMap<String, QuickReplyHandle>()
         private val summaryCountRegex = Regex("""^\d+\s+(new\s+)?messages?(\s+from\s+\d+\s+chats?)?$""", RegexOption.IGNORE_CASE)

@@ -1,5 +1,6 @@
 package com.example.scheduler
 
+import android.app.AlarmManager
 import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,9 +11,11 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -21,18 +24,32 @@ import com.example.MainActivity
 import com.example.PersonalAiApplication
 import com.example.R
 import com.example.whatsapp.WhatsAppNotificationService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
- * Sticky 24/7 Foreground Service for autonomous tasks, WhatsApp background monitoring,
- * and OEM background survival. Handles Android 15+ FGS timeouts cleanly via onTimeout()
- * without throwing ForegroundServiceDidNotStopInTimeException.
+ * Sticky 24/7 Foreground Service for autonomous tasks, always-on WhatsApp Web heartbeat,
+ * and OEM background survival. Renews rolling WakeLock & WifiLock automatically and handles
+ * Android 15+ FGS timeouts cleanly via onTimeout() + AlarmManager + WorkManager revive.
  */
 class AgentForegroundService : Service() {
 
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var heartbeatJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
     @Volatile
     private var stopRequested = false
 
@@ -41,7 +58,8 @@ class AgentForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             stopRequested = true
-            releaseWakeLock()
+            heartbeatJob?.cancel()
+            releaseWakeAndWifiLocks()
             _isRunning.value = false
             runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             runCatching { stopSelf() }
@@ -51,7 +69,7 @@ class AgentForegroundService : Service() {
         stopRequested = false
         val started = runCatching {
             val label = intent?.getStringExtra(EXTRA_LABEL)
-                ?: "24/7 Active • WhatsApp Bot & Virtual Hands Ready"
+                ?: "24/7 Background Engine Ready"
             ensureChannel()
 
             val openIntent = Intent(this, MainActivity::class.java).apply {
@@ -76,7 +94,7 @@ class AgentForegroundService : Service() {
 
             val notification = NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.mipmap.ic_launcher)
-                .setContentTitle("AI Computer Running in Background")
+                .setContentTitle("AI Computer 24/7 Engine")
                 .setContentText(label)
                 .setContentIntent(openPi)
                 .addAction(0, "Pause Daemon", stopPi)
@@ -99,14 +117,55 @@ class AgentForegroundService : Service() {
         }
 
         _isRunning.value = true
-        acquireRollingWakeLock()
+        acquireRollingWakeAndWifiLocks()
+        startContinuousHeartbeatLoop()
 
         runCatching {
             val app = application as? PersonalAiApplication
             app?.container?.workScheduler?.ensureKeepAliveWatchdogScheduled()
-            WhatsAppNotificationService.requestRebindIfNeeded(this)
         }
         return START_STICKY
+    }
+
+    private fun startContinuousHeartbeatLoop() {
+        if (heartbeatJob?.isActive == true) return
+        heartbeatJob = serviceScope.launch {
+            var tick = 0L
+            while (isActive && !stopRequested) {
+                runCatching {
+                    val app = application as? PersonalAiApplication
+                    val container = app?.container
+                    val settings = container?.settingsStore?.settings?.first()
+
+                    // Renew rolling 10-min WakeLock + WifiLock every ~2.5 minutes so 24/7 never drops
+                    if (tick % 12L == 0L) {
+                        acquireRollingWakeAndWifiLocks()
+                    }
+
+                    if (container != null && settings != null) {
+                        if (settings.waWebEnabled) {
+                            withContext(Dispatchers.Main) {
+                                runCatching {
+                                    container.whatsAppWebBridge.ensureInitialized(loadIfNeeded = true)
+                                    container.whatsAppWebBridge.pulseKeepAlive()
+                                }
+                            }
+                        }
+
+                        if (settings.waNotificationReplyEnabled && tick % 4L == 0L) {
+                            WhatsAppNotificationService.requestRebindIfNeeded(this@AgentForegroundService)
+                            container.whatsAppBotEngine.refreshNotificationStatus()
+                        }
+
+                        if ((settings.waWebEnabled || settings.waNotificationReplyEnabled) && tick % 4L == 0L) {
+                            container.whatsAppBotEngine.sweepDueScheduledDispatches()
+                        }
+                    }
+                }
+                tick += 1L
+                delay(12_000L)
+            }
+        }
     }
 
     override fun onTimeout(startId: Int) {
@@ -115,34 +174,63 @@ class AgentForegroundService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Mandatory on Android 15+ when 6-hour dataSync background budget expires:
-        // stop cleanly within seconds and hand over to WorkManager watchdog to avoid OS crash.
+        // stop cleanly within seconds and immediately schedule Alarm + WorkManager revive.
         handleTimeoutCleanup()
     }
 
     private fun handleTimeoutCleanup() {
-        releaseWakeLock()
+        heartbeatJob?.cancel()
+        releaseWakeAndWifiLocks()
         _isRunning.value = false
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-        runCatching { AgentWorkScheduler(applicationContext).triggerImmediateKeepAliveSync(delaySeconds = 5L) }
+        scheduleSelfRevive(delayMs = 3_500L)
         runCatching { stopSelf() }
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
         if (!stopRequested) {
-            runCatching {
-                AgentWorkScheduler(applicationContext).triggerImmediateKeepAliveSync(delaySeconds = 2L)
-            }
+            scheduleSelfRevive(delayMs = 2_000L)
         }
     }
 
     override fun onDestroy() {
-        releaseWakeLock()
+        heartbeatJob?.cancel()
+        serviceScope.cancel()
+        releaseWakeAndWifiLocks()
         _isRunning.value = false
+        if (!stopRequested) {
+            scheduleSelfRevive(delayMs = 4_000L)
+        }
         super.onDestroy()
     }
 
-    private fun acquireRollingWakeLock() {
+    private fun scheduleSelfRevive(delayMs: Long) {
+        runCatching {
+            AgentWorkScheduler(applicationContext).triggerImmediateKeepAliveSync(
+                delaySeconds = (delayMs / 1000L).coerceIn(1L, 30L)
+            )
+        }
+        runCatching {
+            val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val reviveIntent = Intent(applicationContext, BootAndKeepAliveReceiver::class.java).apply {
+                action = BootAndKeepAliveReceiver.ACTION_REVIVE_DAEMON
+            }
+            val pi = PendingIntent.getBroadcast(
+                applicationContext,
+                NOTIF_ID + 99,
+                reviveIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            am.setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + delayMs,
+                pi
+            )
+        }
+    }
+
+    private fun acquireRollingWakeAndWifiLocks() {
         runCatching {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             if (wakeLock == null) {
@@ -150,17 +238,31 @@ class AgentForegroundService : Service() {
                     setReferenceCounted(false)
                 }
             }
-            wakeLock?.let { wl ->
-                if (!wl.isHeld) {
-                    wl.acquire(10 * 60_000L) // Rolling 10-min wake lock renewed by background keeper
+            wakeLock?.acquire(10 * 60_000L)
+        }
+        runCatching {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            if (wifiLock == null) {
+                @Suppress("DEPRECATION")
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "PersonalAiComputer:WaWebWifiLock").apply {
+                    setReferenceCounted(false)
                 }
             }
+            wifiLock?.let { if (!it.isHeld) it.acquire() }
         }
     }
 
-    private fun releaseWakeLock() {
+    private fun releaseWakeAndWifiLocks() {
         runCatching {
             wakeLock?.let { if (it.isHeld) it.release() }
+        }
+        runCatching {
+            wifiLock?.let { if (it.isHeld) it.release() }
         }
     }
 

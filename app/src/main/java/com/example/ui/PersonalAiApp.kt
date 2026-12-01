@@ -136,6 +136,9 @@ fun PersonalAiApp(
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val availableUpdate by viewModel.availableUpdate.collectAsStateWithLifecycle()
     val isCheckingUpdate by viewModel.isCheckingUpdate.collectAsStateWithLifecycle()
+    val latestBuildRun by viewModel.latestBuildRun.collectAsStateWithLifecycle()
+    val isTriggeringBuild by viewModel.isTriggeringBuild.collectAsStateWithLifecycle()
+    val isPollingBuild by viewModel.isPollingBuild.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val navController = rememberNavController()
@@ -401,7 +404,9 @@ fun PersonalAiApp(
                                     webBridge = viewModel.whatsAppWebBridge,
                                     observeChatMessages = viewModel::observeWhatsAppChatMessages,
                                     onRefreshStatus = viewModel::refreshWhatsAppStatus,
-                                    onToggleMaster = viewModel::toggleWhatsAppBotMaster,
+                                    onToggleMaster = viewModel::toggleWhatsAppWeb24x7,
+                                    onToggleWaWeb = viewModel::toggleWhatsAppWeb24x7,
+                                    onToggleNotifQuickReply = viewModel::toggleWhatsAppNotificationReply,
                                     onSaveGlobalRules = viewModel::updateWhatsAppGlobalRules,
                                     onSaveAdvancedConfig = viewModel::updateWhatsAppAdvancedConfig,
                                     onClearTakeovers = viewModel::clearWhatsAppTakeovers,
@@ -434,8 +439,10 @@ fun PersonalAiApp(
                                     workspaceFiles = files,
                                     accessibilityConnected = accessibilityConnected,
                                     accessibilityHealth = accessibilityHealth,
+                                    virtualHandsEnabled = settings.virtualHandsEnabled,
                                     activeWindowPackage = activeWindowPkg,
                                     observedNodes = observedNodes,
+                                    onToggleVirtualHands = viewModel::toggleVirtualHands,
                                     onOpenAccessibilitySettings = { viewModel.deviceController.openAccessibilitySettings() },
                                     onOpenAppInfoSettings = viewModel::openOwnAppInfoRestrictedSettings,
                                     onInspectScreen = viewModel::inspectDeviceScreen,
@@ -569,11 +576,15 @@ fun PersonalAiApp(
                                 PermissionsAndSecurityScreen(
                                     accessibilityConnected = accessibilityConnected,
                                     accessibilityHealth = accessibilityHealth,
+                                    virtualHandsEnabled = settings.virtualHandsEnabled,
+                                    waNotificationReplyEnabled = settings.waNotificationReplyEnabled,
                                     backgroundKeepAliveEnabled = settings.backgroundKeepAliveEnabled,
                                     daemonRunning = daemonRunning,
                                     batteryUnrestricted = batteryUnrestricted,
                                     waNotificationBound = waNotificationBound,
                                     networkEvents = networkEvents,
+                                    onToggleVirtualHands = viewModel::toggleVirtualHands,
+                                    onToggleWaNotificationReply = viewModel::toggleWhatsAppNotificationReply,
                                     onOpenAccessibilitySettings = { viewModel.deviceController.openAccessibilitySettings() },
                                     onToggleBackgroundKeepAlive = viewModel::toggleBackgroundKeepAlive,
                                     onOpenBatterySettings = viewModel::openBatteryUnrestrictedSettings,
@@ -583,12 +594,26 @@ fun PersonalAiApp(
                                 )
                             }
                             composable(AppDestination.About.route) {
+                                LaunchedEffect(settings.updateRepoSlug) {
+                                    viewModel.refreshLatestGithubBuildStatus(silent = true)
+                                }
                                 AboutApplicationScreen(
                                     installedIdentity = viewModel.installedAppIdentity,
                                     availableUpdate = availableUpdate,
                                     isCheckingUpdate = isCheckingUpdate,
+                                    updateRepoSlug = settings.updateRepoSlug,
+                                    autoCheckUpdatesEnabled = settings.autoCheckUpdatesEnabled,
+                                    githubPatMasked = viewModel.getMaskedSecret(SecretSlot.GITHUB_PAT),
+                                    latestBuildRun = latestBuildRun,
+                                    isTriggeringBuild = isTriggeringBuild,
+                                    isPollingBuild = isPollingBuild,
                                     onCheckForUpdate = { viewModel.checkForAppUpdate(silent = false) },
                                     onDownloadInPlaceUpdate = viewModel::launchInPlaceUpdate,
+                                    onSaveRepoConfig = viewModel::saveUpdateRepoConfig,
+                                    onSaveGithubPat = { token -> viewModel.saveSecret(SecretSlot.GITHUB_PAT, token) },
+                                    onDeleteGithubPat = { viewModel.deleteSecret(SecretSlot.GITHUB_PAT) },
+                                    onRefreshBuildStatus = { viewModel.refreshLatestGithubBuildStatus(silent = false) },
+                                    onTriggerCloudBuild = viewModel::triggerGithubCloudBuild,
                                     lastCrashReport = lastCrashReport,
                                     onClearCrashReport = viewModel::clearLastCrashReport
                                 )

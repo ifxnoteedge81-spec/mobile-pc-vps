@@ -174,6 +174,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isCheckingUpdate = MutableStateFlow(false)
     val isCheckingUpdate: StateFlow<Boolean> = _isCheckingUpdate.asStateFlow()
 
+    private val _latestBuildRun = MutableStateFlow<com.example.runtime.GithubBuildRunInfo?>(null)
+    val latestBuildRun: StateFlow<com.example.runtime.GithubBuildRunInfo?> = _latestBuildRun.asStateFlow()
+
+    private val _isTriggeringBuild = MutableStateFlow(false)
+    val isTriggeringBuild: StateFlow<Boolean> = _isTriggeringBuild.asStateFlow()
+
+    private val _isPollingBuild = MutableStateFlow(false)
+    val isPollingBuild: StateFlow<Boolean> = _isPollingBuild.asStateFlow()
+
+    private var buildPollJob: kotlinx.coroutines.Job? = null
+
     val browserController get() = container.browserController
     val deviceController get() = container.deviceController
     val whatsAppWebBridge get() = container.whatsAppWebBridge
@@ -193,28 +204,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     "রিস্টার্ট সম্পন্ন: RAM ${current.ramBudgetMb} MB ও ROM ${current.storageQuotaMb} MB সক্রিয় — ${totalKeys}টি API Key ও সব ডেটা/কোড সুরক্ষিত আছে।"
                 )
             }
+            if (current.autoCheckUpdatesEnabled) {
+                checkForAppUpdate(silent = true)
+            }
         }
         refreshSystemRuntimeHealth()
         refreshFiles()
-        checkForAppUpdate(silent = true)
     }
 
     fun refreshSystemRuntimeHealth() {
         val app = getApplication<Application>()
+        val cur = settings.value
+        com.example.accessibility.PersonalAiAccessibilityService.setVirtualHandsActive(cur.virtualHandsEnabled)
+        WhatsAppNotificationService.isNotificationReplyEnabledFlag = cur.waNotificationReplyEnabled
+
         container.deviceController.refreshAccessibilityStatus()
-        WhatsAppNotificationService.requestRebindIfNeeded(app)
+        if (cur.waNotificationReplyEnabled) {
+            WhatsAppNotificationService.requestRebindIfNeeded(app)
+        }
         container.whatsAppBotEngine.refreshNotificationStatus()
         _batteryUnrestricted.value = AgentForegroundService.isIgnoringBatteryOptimizations(app)
-        val cur = settings.value
-        if (cur.backgroundKeepAliveEnabled || cur.waBotEnabled) {
-            AgentForegroundService.startOrRefresh(
-                app,
-                if (cur.waBotEnabled) "24/7 Active • WhatsApp AI Bot & Virtual Hands Ready"
-                else "24/7 Background Engine Active • Virtual Hands Ready"
-            )
+        val shouldKeepDaemon = com.example.scheduler.KeepAlivePolicy.shouldKeepBackgroundDaemonAlive(
+            keepAliveEnabled = cur.backgroundKeepAliveEnabled,
+            waWebEnabled = cur.waWebEnabled,
+            waNotificationReplyEnabled = cur.waNotificationReplyEnabled,
+            virtualHandsEnabled = cur.virtualHandsEnabled,
+            handsFreeVoiceEnabled = cur.voiceHandsFreeEnabled
+        )
+        if (shouldKeepDaemon) {
+            val label = when {
+                cur.waWebEnabled -> "24/7 Active • WhatsApp Web Live"
+                cur.waNotificationReplyEnabled -> "24/7 Active • Notification Quick-Reply"
+                cur.virtualHandsEnabled -> "24/7 Active • Virtual Hands Ready"
+                else -> "24/7 Background Engine Active"
+            }
+            AgentForegroundService.startOrRefresh(app, label)
             container.workScheduler.ensureKeepAliveWatchdogScheduled()
         }
-        if (cur.waBotEnabled) {
+        if (cur.waWebEnabled) {
             viewModelScope.launch(Dispatchers.Main) {
                 container.whatsAppWebBridge.ensureInitialized(loadIfNeeded = true)
                 container.whatsAppWebBridge.pulseKeepAlive()
@@ -226,15 +253,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             container.settingsStore.updateBackgroundKeepAlive(enabled)
             val app = getApplication<Application>()
+            val cur = settings.value
+            val anyModuleActive = cur.waWebEnabled || cur.waNotificationReplyEnabled || cur.virtualHandsEnabled
             if (enabled) {
                 container.workScheduler.ensureKeepAliveWatchdogScheduled()
                 AgentForegroundService.startOrRefresh(app, "24/7 Background Engine Active • Ready")
                 showBanner("24/7 ব্যাকগ্রাউন্ড ইঞ্জিন চালু হয়েছে।")
-            } else if (!settings.value.waBotEnabled) {
+            } else if (!anyModuleActive) {
                 AgentForegroundService.stopDaemon(app)
                 showBanner("ব্যাকগ্রাউন্ড Always-On ইঞ্জিন বন্ধ করা হয়েছে।")
             } else {
-                showBanner("WhatsApp Bot চালু থাকায় ব্যাকগ্রাউন্ড ইঞ্জিন সচল থাকবে।")
+                showBanner("সক্রিয় মডিউল চালু থাকায় ব্যাকগ্রাউন্ড ইঞ্জিন সচল থাকবে।")
             }
         }
     }
@@ -257,25 +286,130 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_isCheckingUpdate.value) return
         viewModelScope.launch {
             _isCheckingUpdate.value = true
-            container.updateChecker.checkLatestRelease().fold(
+            val current = container.settingsStore.settings.first()
+            val repoSlug = current.updateRepoSlug
+            val token = container.keyStore.getSecret(SecretSlot.GITHUB_PAT)
+            container.updateChecker.checkLatestRelease(repoSlug = repoSlug, githubToken = token).fold(
                 onSuccess = { info ->
                     if (info.isUpdateAvailable) {
                         _availableUpdate.value = info
+                        if (info.latestVersionCode > current.lastNotifiedVersionCode) {
+                            container.updateChecker.postUpdateAvailableNotification(info)
+                            container.settingsStore.markUpdateVersionNotified(info.latestVersionCode)
+                        }
                         if (!silent) {
-                            showBanner("নতুন আপডেট (${info.latestVersion}) পাওয়া গেছে — আনইনস্টল ছাড়াই ইন-প্লেস আপডেট করুন।")
+                            showBanner("নতুন আপডেট (${info.latestVersion}) পাওয়া গেছে [$repoSlug] — নোটিফিকেশন/Update বাটনে ট্যাপ করে আপডেট করুন।")
                         }
                     } else if (!silent) {
                         _availableUpdate.value = null
-                        showBanner("আপনি সর্বশেষ ভার্সন (${installedAppIdentity.versionName}) ব্যবহার করছেন।")
+                        showBanner("আপনি সর্বশেষ ভার্সন (${installedAppIdentity.versionName}) ব্যবহার করছেন [$repoSlug]।")
                     }
                 },
                 onFailure = { err ->
                     if (!silent) {
-                        showBanner("আপডেট চেক ব্যর্থ: ${err.message}")
+                        showBanner("আপডেট চেক ব্যর্থ ($repoSlug): ${err.message}")
                     }
                 }
             )
             _isCheckingUpdate.value = false
+        }
+    }
+
+    fun saveUpdateRepoConfig(rawRepoInput: String, autoCheckEnabled: Boolean) {
+        val normalized = com.example.runtime.AppUpdateChecker.normalizeRepoSlug(rawRepoInput)
+        if (normalized.isBlank()) {
+            showBanner("সঠিক GitHub Repo দিন, যেমন: username/repo বা https://github.com/username/repo")
+            return
+        }
+        viewModelScope.launch {
+            container.settingsStore.updateRepoConfig(normalized, autoCheckEnabled)
+            _availableUpdate.value = null
+            _latestBuildRun.value = null
+            showBanner("GitHub Repo সেট হয়েছে: $normalized — বিল্ড ও আপডেট সিঙ্ক হচ্ছে...")
+            refreshLatestGithubBuildStatus(silent = true)
+            checkForAppUpdate(silent = false)
+        }
+    }
+
+    fun refreshLatestGithubBuildStatus(silent: Boolean = false) {
+        viewModelScope.launch {
+            val repoSlug = container.settingsStore.settings.first().updateRepoSlug
+            val token = container.keyStore.getSecret(SecretSlot.GITHUB_PAT)
+            container.updateChecker.fetchLatestBuildStatus(repoSlug = repoSlug, githubToken = token).fold(
+                onSuccess = { runInfo ->
+                    _latestBuildRun.value = runInfo
+                    if (!silent) {
+                        if (runInfo == null) {
+                            showBanner("$repoSlug-এ এখনো কোনো GitHub Actions রান পাওয়া যায়নি।")
+                        } else {
+                            val stateText = runInfo.conclusion.ifBlank { runInfo.status }.uppercase()
+                            showBanner("সর্বশেষ বিল্ড #${runInfo.runNumber}: $stateText")
+                        }
+                    }
+                },
+                onFailure = { err ->
+                    if (!silent) {
+                        showBanner("বিল্ড স্ট্যাটাস চেক ব্যর্থ: ${err.message}")
+                    }
+                }
+            )
+        }
+    }
+
+    fun triggerGithubCloudBuild(branch: String = "main") {
+        if (_isTriggeringBuild.value) return
+        viewModelScope.launch {
+            val repoSlug = container.settingsStore.settings.first().updateRepoSlug
+            val token = container.keyStore.getSecret(SecretSlot.GITHUB_PAT)
+            if (token.isNullOrBlank()) {
+                showBanner("ক্লাউড বিল্ড চালাতে নিচে GitHub Token (PAT) সেভ করুন (repo + workflow পারমিশনসহ)।")
+                return@launch
+            }
+            _isTriggeringBuild.value = true
+            val result = container.updateChecker.triggerGithubCloudBuild(
+                repoSlug = repoSlug,
+                branch = branch,
+                githubToken = token
+            )
+            _isTriggeringBuild.value = false
+            result.fold(
+                onSuccess = { msg ->
+                    showBanner(msg)
+                    startPollingGithubBuild(repoSlug, token)
+                },
+                onFailure = { err ->
+                    showBanner("বিল্ড শুরু ব্যর্থ: ${err.message}")
+                }
+            )
+        }
+    }
+
+    private fun startPollingGithubBuild(repoSlug: String, token: String?) {
+        buildPollJob?.cancel()
+        buildPollJob = viewModelScope.launch {
+            _isPollingBuild.value = true
+            try {
+                kotlinx.coroutines.delay(4_000L)
+                for (attempt in 0 until 24) {
+                    val runRes = container.updateChecker.fetchLatestBuildStatus(repoSlug, token)
+                    val run = runRes.getOrNull()
+                    if (run != null) {
+                        _latestBuildRun.value = run
+                        if (run.status.equals("completed", ignoreCase = true)) {
+                            if (run.conclusion.equals("success", ignoreCase = true)) {
+                                showBanner("GitHub বিল্ড #${run.runNumber} সফল! নতুন APK চেক করা হচ্ছে...")
+                                checkForAppUpdate(silent = false)
+                            } else {
+                                showBanner("GitHub বিল্ড #${run.runNumber} শেষ (${run.conclusion.ifBlank { "failed" }})।")
+                            }
+                            break
+                        }
+                    }
+                    if (attempt < 23) kotlinx.coroutines.delay(12_000L)
+                }
+            } finally {
+                _isPollingBuild.value = false
+            }
         }
     }
 
@@ -284,7 +418,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun launchInPlaceUpdate(downloadUrl: String) {
-        container.updateChecker.openInPlaceUpdateDownload(downloadUrl).onFailure { err ->
+        container.updateChecker.openInPlaceUpdateDownload(
+            url = downloadUrl,
+            fallbackRepoSlug = settings.value.updateRepoSlug
+        ).onFailure { err ->
             showBanner("ডাউনলোড লিংক খুলতে ব্যর্থ: ${err.message}")
         }
     }
@@ -1005,21 +1142,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleWhatsAppBotMaster(enabled: Boolean) {
+        toggleWhatsAppWeb24x7(enabled)
+    }
+
+    fun toggleWhatsAppWeb24x7(enabled: Boolean) {
         viewModelScope.launch {
-            container.settingsStore.updateWhatsAppBotConfig(enabled = enabled)
+            container.settingsStore.setWaWebEnabled(enabled)
             val app = getApplication<Application>()
             if (enabled) {
-                AgentForegroundService.startOrRefresh(app, "24/7 Active • WhatsApp AI Bot Running")
+                AgentForegroundService.startOrRefresh(app, "24/7 Active • WhatsApp Web Live")
                 container.workScheduler.ensureKeepAliveWatchdogScheduled()
-                WhatsAppNotificationService.requestRebindIfNeeded(app)
-                container.whatsAppBotEngine.refreshNotificationStatus()
                 withContext(Dispatchers.Main) {
                     container.whatsAppWebBridge.ensureInitialized(loadIfNeeded = true)
                     container.whatsAppWebBridge.pulseKeepAlive()
                 }
-                showBanner("WhatsApp AI Bot ও 24/7 ব্যাকগ্রাউন্ড ইঞ্জিন চালু হয়েছে।")
+                showBanner("WhatsApp Web ২৪/৭ মোড চালু হয়েছে (Notification Quick-Reply ও Virtual Hands সম্পূর্ণ আলাদা)।")
             } else {
-                showBanner("WhatsApp AI Bot বন্ধ করা হয়েছে।")
+                showBanner("WhatsApp Web ২৪/৭ মোড বন্ধ করা হয়েছে।")
+            }
+        }
+    }
+
+    fun toggleWhatsAppNotificationReply(enabled: Boolean) {
+        viewModelScope.launch {
+            container.settingsStore.setWaNotificationReplyEnabled(enabled)
+            WhatsAppNotificationService.isNotificationReplyEnabledFlag = enabled
+            val app = getApplication<Application>()
+            if (enabled) {
+                AgentForegroundService.startOrRefresh(app, "24/7 Active • Notification Quick-Reply")
+                container.workScheduler.ensureKeepAliveWatchdogScheduled()
+                WhatsAppNotificationService.requestRebindIfNeeded(app)
+                container.whatsAppBotEngine.refreshNotificationStatus()
+                showBanner("Notification Quick-Reply আলাদাভাবে চালু হয়েছে।")
+            } else {
+                showBanner("Notification Quick-Reply বন্ধ করা হয়েছে (WhatsApp Web ২৪/৭ অপরিবর্তিত)।")
+            }
+        }
+    }
+
+    fun toggleVirtualHands(enabled: Boolean) {
+        viewModelScope.launch {
+            container.settingsStore.setVirtualHandsEnabled(enabled)
+            com.example.accessibility.PersonalAiAccessibilityService.setVirtualHandsActive(enabled)
+            val app = getApplication<Application>()
+            if (enabled) {
+                if (container.deviceController.accessibilityConnected.value) {
+                    AgentForegroundService.startOrRefresh(app, "24/7 Active • Virtual Hands Ready")
+                }
+                showBanner("Virtual Hands আলাদাভাবে চালু হয়েছে।")
+            } else {
+                showBanner("Virtual Hands বন্ধ করা হয়েছে (WhatsApp Web ও Notification অপরিবর্তিত)।")
             }
         }
     }

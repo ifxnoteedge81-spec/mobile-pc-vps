@@ -60,8 +60,10 @@ fun VirtualDesktopScreen(
     accessibilityHealth: com.example.accessibility.AccessibilityHealthState =
         if (accessibilityConnected) com.example.accessibility.AccessibilityHealthState.CONNECTED
         else com.example.accessibility.AccessibilityHealthState.DISABLED,
+    virtualHandsEnabled: Boolean = false,
     activeWindowPackage: String,
     observedNodes: List<ObservedUiNode>,
+    onToggleVirtualHands: (Boolean) -> Unit = {},
     onOpenAccessibilitySettings: () -> Unit,
     onOpenAppInfoSettings: () -> Unit = {},
     onInspectScreen: () -> Unit,
@@ -183,20 +185,37 @@ fun VirtualDesktopScreen(
 
         // Window 4: Controller B — Virtual Hands & Screen Observation (Accessibility Service)
         item {
-            GlassOsCard(borderColor = if (accessibilityConnected) EmeraldPulse else AmberWarning) {
+            GlassOsCard(borderColor = if (accessibilityConnected && virtualHandsEnabled) EmeraldPulse else AmberWarning) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Filled.TouchApp, contentDescription = null, tint = if (accessibilityConnected) EmeraldPulse else AmberWarning)
+                        Icon(Icons.Filled.TouchApp, contentDescription = null, tint = if (accessibilityConnected && virtualHandsEnabled) EmeraldPulse else AmberWarning)
                         Spacer(Modifier.width(8.dp))
                         Text("Virtual Hands (Controller B)", style = MaterialTheme.typography.titleSmall)
                     }
                     StatusBadge(
-                        label = accessibilityHealth.label,
-                        color = if (accessibilityConnected) EmeraldPulse else AmberWarning
+                        label = if (!virtualHandsEnabled) "TOGGLE OFF" else accessibilityHealth.label,
+                        color = if (accessibilityConnected && virtualHandsEnabled) EmeraldPulse else AmberWarning
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Virtual Hands ব্যবহার (আলাদা সুইচ — যখন কাজ করবেন কেবল তখনই ON রাখুন)",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f)
+                    )
+                    androidx.compose.material3.Switch(
+                        checked = virtualHandsEnabled,
+                        onCheckedChange = onToggleVirtualHands,
+                        modifier = Modifier.testTag("virtual_hands_switch")
                     )
                 }
                 Spacer(Modifier.height(6.dp))

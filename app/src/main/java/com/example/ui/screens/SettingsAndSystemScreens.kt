@@ -19,10 +19,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Tune
@@ -789,11 +791,15 @@ fun PermissionsAndSecurityScreen(
     accessibilityHealth: com.example.accessibility.AccessibilityHealthState =
         if (accessibilityConnected) com.example.accessibility.AccessibilityHealthState.CONNECTED
         else com.example.accessibility.AccessibilityHealthState.DISABLED,
+    virtualHandsEnabled: Boolean = false,
+    waNotificationReplyEnabled: Boolean = false,
     backgroundKeepAliveEnabled: Boolean = true,
     daemonRunning: Boolean = false,
     batteryUnrestricted: Boolean = false,
     waNotificationBound: Boolean = false,
     networkEvents: List<NetworkEvent>,
+    onToggleVirtualHands: (Boolean) -> Unit = {},
+    onToggleWaNotificationReply: (Boolean) -> Unit = {},
     onOpenAccessibilitySettings: () -> Unit,
     onToggleBackgroundKeepAlive: (Boolean) -> Unit = {},
     onOpenBatterySettings: () -> Unit = {},
@@ -864,8 +870,11 @@ fun PermissionsAndSecurityScreen(
 
         item {
             GlassOsCard {
-                Text("System Permissions", style = MaterialTheme.typography.titleSmall)
+                Text("System Permissions & Independent Toggles", style = MaterialTheme.typography.titleSmall)
                 Spacer(Modifier.height(8.dp))
+                SwitchRow("Virtual Hands সক্রিয় (আলাদা সুইচ)", virtualHandsEnabled, onToggleVirtualHands)
+                SwitchRow("WhatsApp Notification Quick-Reply (আলাদা সুইচ)", waNotificationReplyEnabled, onToggleWaNotificationReply)
+                Spacer(Modifier.height(6.dp))
                 PermissionActionRow(
                     title = "Accessibility Virtual Hands",
                     status = when (accessibilityHealth) {
@@ -986,12 +995,29 @@ fun AboutApplicationScreen(
     installedIdentity: com.example.runtime.InstalledAppIdentity? = null,
     availableUpdate: com.example.runtime.AppUpdateInfo? = null,
     isCheckingUpdate: Boolean = false,
+    updateRepoSlug: String = com.example.runtime.AppUpdateChecker.DEFAULT_REPO_SLUG,
+    autoCheckUpdatesEnabled: Boolean = true,
+    githubPatMasked: String = "Not configured",
+    latestBuildRun: com.example.runtime.GithubBuildRunInfo? = null,
+    isTriggeringBuild: Boolean = false,
+    isPollingBuild: Boolean = false,
     onCheckForUpdate: () -> Unit = {},
     onDownloadInPlaceUpdate: (String) -> Unit = {},
+    onSaveRepoConfig: (String, Boolean) -> Unit = { _, _ -> },
+    onSaveGithubPat: (String) -> Unit = {},
+    onDeleteGithubPat: () -> Unit = {},
+    onRefreshBuildStatus: () -> Unit = {},
+    onTriggerCloudBuild: (String) -> Unit = {},
     lastCrashReport: String? = null,
     onClearCrashReport: () -> Unit = {}
 ) {
     val versionLabel = installedIdentity?.versionName ?: "1.0"
+    var repoInput by remember(updateRepoSlug) { mutableStateOf(updateRepoSlug) }
+    var autoCheck by remember(autoCheckUpdatesEnabled) { mutableStateOf(autoCheckUpdatesEnabled) }
+    var branchInput by remember { mutableStateOf("main") }
+    var patInput by remember { mutableStateOf("") }
+    var showAdvancedCloudBuild by remember { mutableStateOf(false) }
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -1002,9 +1028,172 @@ fun AboutApplicationScreen(
         item {
             SectionHeader(
                 title = "Personal AI Computer v$versionLabel",
-                subtitle = "Local-First Autonomous Mobile Agent • In-Place Update Enabled",
+                subtitle = "Local-First Autonomous Mobile Agent • GitHub Repo Auto-Sync & In-Place Update",
                 icon = Icons.Filled.Info
             )
+        }
+        item {
+            GlassOsCard(borderColor = NeuralCyan.copy(alpha = 0.55f)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("GitHub Repo Auto-Sync", style = MaterialTheme.typography.titleSmall)
+                    val runLabel = when {
+                        isTriggeringBuild -> "TRIGGERING"
+                        isPollingBuild -> "BUILDING..."
+                        latestBuildRun != null -> (latestBuildRun.conclusion.ifBlank { latestBuildRun.status }).uppercase()
+                        else -> "AUTO SYNC"
+                    }
+                    val runColor = when {
+                        isTriggeringBuild || isPollingBuild -> AmberWarning
+                        latestBuildRun?.conclusion == "success" -> EmeraldPulse
+                        latestBuildRun?.conclusion == "failure" -> CoralAlert
+                        else -> NeuralCyan
+                    }
+                    StatusBadge(label = runLabel, color = runColor)
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "শুধু আপনার GitHub Repo URL (বা username/repo) বসিয়ে Save করুন — Google AI Studio থেকে কোড GitHub-এ পুশ হয়ে Actions বিল্ড শেষ হলেই অ্যাপ অটোমেটিক সিঙ্ক করে নোটিফিকেশন পাঠাবে। নোটিফিকেশন বা Update বাটনে ট্যাপ করলে APK ডাউনলোড হয়ে Android ইনস্টল পপআপে Update দেখাবে (Android নিরাপত্তার কারণে সিস্টেম কনফার্মেশনে ১টি ট্যাপ প্রয়োজন হয়)।",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = repoInput,
+                    onValueChange = { repoInput = it },
+                    label = { Text("GitHub Repo URL বা owner/repo") },
+                    placeholder = { Text("https://github.com/ifxnoteedge81-spec/mobile-pc-vps") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("github_repo_slug_input")
+                )
+                Spacer(Modifier.height(6.dp))
+                SwitchRow("অটো আপডেট চেক ও নোটিফিকেশন পাঠান (Auto-Sync)", autoCheck) {
+                    autoCheck = it
+                    onSaveRepoConfig(repoInput, it)
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = { onSaveRepoConfig(repoInput, autoCheck) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("save_github_repo_button")
+                    ) {
+                        Text("Save Repo & Sync")
+                    }
+                    OutlinedButton(
+                        onClick = onRefreshBuildStatus,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("refresh_build_status_button")
+                    ) {
+                        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Build Status")
+                    }
+                }
+                if (latestBuildRun != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Build #${latestBuildRun.runNumber} (${latestBuildRun.branch}): ${latestBuildRun.workflowName} • " +
+                            "${latestBuildRun.status}/${latestBuildRun.conclusion.ifBlank { "running" }}\n" +
+                            latestBuildRun.commitTitle.take(120),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (latestBuildRun.conclusion == "success") EmeraldPulse else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                TextButton(
+                    onClick = { showAdvancedCloudBuild = !showAdvancedCloudBuild },
+                    modifier = Modifier.testTag("toggle_advanced_cloud_build")
+                ) {
+                    Text(
+                        if (showAdvancedCloudBuild) "Hide Optional PAT / Manual Build ▲"
+                        else "Optional: Manual Cloud Build Trigger (PAT) ▼"
+                    )
+                }
+                if (showAdvancedCloudBuild) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("GitHub Token (শুধু প্রাইভেট রিপো বা ম্যানুয়াল রান-এর জন্য)", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
+                        StatusBadge(
+                            label = githubPatMasked,
+                            color = if (githubPatMasked == "Not configured") AmberWarning else EmeraldPulse
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = patInput,
+                        onValueChange = { patInput = it },
+                        label = { Text("GitHub PAT (ঐচ্ছিক)") },
+                        placeholder = { Text("ghp_... বা github_pat_...") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("github_pat_input")
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { onSaveGithubPat(patInput); patInput = "" },
+                            modifier = Modifier.testTag("save_github_pat_button")
+                        ) {
+                            Text("Save Token")
+                        }
+                        TextButton(onClick = onDeleteGithubPat) {
+                            Text("Clear")
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = branchInput,
+                            onValueChange = { branchInput = it },
+                            label = { Text("Branch") },
+                            singleLine = true,
+                            modifier = Modifier.weight(0.42f)
+                        )
+                        Button(
+                            onClick = { onTriggerCloudBuild(branchInput) },
+                            enabled = !isTriggeringBuild && !isPollingBuild,
+                            modifier = Modifier
+                                .weight(0.58f)
+                                .testTag("trigger_cloud_build_button")
+                        ) {
+                            Icon(
+                                if (isPollingBuild) Icons.Filled.Build else Icons.Filled.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                when {
+                                    isTriggeringBuild -> "Starting..."
+                                    isPollingBuild -> "Building APK..."
+                                    else -> "Cloud Build Now"
+                                }
+                            )
+                        }
+                    }
+                }
+            }
         }
         item {
             GlassOsCard(borderColor = if (availableUpdate?.isUpdateAvailable == true) EmeraldPulse else NeuralCyan.copy(alpha = 0.45f)) {
@@ -1021,7 +1210,8 @@ fun AboutApplicationScreen(
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "একই সাইনিং কী দিয়ে তৈরি প্রতিটি নতুন ভার্সন আগের অ্যাপের ওপর আনইনস্টল ছাড়াই ১০০% ইন-প্লেস আপডেট হবে — সব API Key, মেমরি, স্কিল ও ফাইল অক্ষত থাকবে। (কেবল ভিন্ন সাইনিং কী-এর পুরোনো বিল্ড থেকে প্রথমবার সুইচ করলে একবার আনইনস্টল লাগে; ইনস্টলের পর Restricted Settings ও Battery Unrestricted চেক করুন।)",
+                    "Active Source: $updateRepoSlug\n" +
+                        "একই সাইনিং কী দিয়ে তৈরি প্রতিটি নতুন ভার্সন আগের অ্যাপের ওপর আনইনস্টল ছাড়াই ১০০% ইন-প্লেস আপডেট হবে — সব API Key, মেমরি, স্কিল ও ফাইল অক্ষত থাকবে।",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

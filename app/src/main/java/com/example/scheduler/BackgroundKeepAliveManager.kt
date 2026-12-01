@@ -20,18 +20,28 @@ import kotlinx.coroutines.withContext
 object KeepAlivePolicy {
     fun shouldKeepBackgroundDaemonAlive(
         keepAliveEnabled: Boolean,
-        waBotEnabled: Boolean,
-        handsFreeVoiceEnabled: Boolean,
-        hasPendingWork: Boolean
-    ): Boolean = keepAliveEnabled || waBotEnabled || handsFreeVoiceEnabled || hasPendingWork
+        waBotEnabled: Boolean = false,
+        handsFreeVoiceEnabled: Boolean = false,
+        hasPendingWork: Boolean = false,
+        waWebEnabled: Boolean = false,
+        waNotificationReplyEnabled: Boolean = false,
+        virtualHandsEnabled: Boolean = false
+    ): Boolean = keepAliveEnabled ||
+        waBotEnabled ||
+        waWebEnabled ||
+        waNotificationReplyEnabled ||
+        virtualHandsEnabled ||
+        handsFreeVoiceEnabled ||
+        hasPendingWork
 
-    fun shouldStartWhatsAppBridgeOnWake(waBotEnabled: Boolean): Boolean = waBotEnabled
+    fun shouldStartWhatsAppBridgeOnWake(waWebEnabled: Boolean): Boolean = waWebEnabled
 
     fun shouldRebindNotificationListener(
-        waBotEnabled: Boolean,
+        waNotificationReplyEnabled: Boolean = false,
         permissionGrantedInSettings: Boolean,
-        isListenerBound: Boolean
-    ): Boolean = waBotEnabled && permissionGrantedInSettings && !isListenerBound
+        isListenerBound: Boolean,
+        waBotEnabled: Boolean = false
+    ): Boolean = (waNotificationReplyEnabled || waBotEnabled) && permissionGrantedInSettings && !isListenerBound
 
     fun computeRestartBackoffMs(attempt: Int): Long {
         val clamped = attempt.coerceIn(0, 4)
@@ -59,12 +69,19 @@ class KeepAliveWatchdogWorker(
             .getOrDefault(false)
 
         val keepAlive = settings?.backgroundKeepAliveEnabled ?: true
-        val waEnabled = settings?.waBotEnabled ?: false
+        val waWebEnabled = settings?.waWebEnabled ?: false
+        val waNotifEnabled = settings?.waNotificationReplyEnabled ?: false
+        val virtualHandsEnabled = settings?.virtualHandsEnabled ?: false
         val voiceEnabled = settings?.voiceHandsFreeEnabled ?: false
+
+        com.example.accessibility.PersonalAiAccessibilityService.setVirtualHandsActive(virtualHandsEnabled)
+        WhatsAppNotificationService.isNotificationReplyEnabledFlag = waNotifEnabled
 
         val shouldRun = KeepAlivePolicy.shouldKeepBackgroundDaemonAlive(
             keepAliveEnabled = keepAlive,
-            waBotEnabled = waEnabled,
+            waWebEnabled = waWebEnabled,
+            waNotificationReplyEnabled = waNotifEnabled,
+            virtualHandsEnabled = virtualHandsEnabled,
             handsFreeVoiceEnabled = voiceEnabled,
             hasPendingWork = pendingWa.isNotEmpty() || hasEnabledRules
         )
@@ -74,9 +91,11 @@ class KeepAliveWatchdogWorker(
                 AgentForegroundService.isIgnoringBatteryOptimizations(applicationContext)
             if (canStartFgsFromBackground) {
                 val statusLabel = when {
-                    waEnabled -> "24/7 Active • WhatsApp AI Bot & Virtual Hands Ready"
-                    voiceEnabled -> "24/7 Active • Voice Guard & Automation Ready"
-                    else -> "24/7 Background Engine Active • Ready for Tasks"
+                    waWebEnabled -> "24/7 Active • WhatsApp Web Live"
+                    waNotifEnabled -> "24/7 Active • Notification Quick-Reply"
+                    virtualHandsEnabled -> "24/7 Active • Virtual Hands Ready"
+                    voiceEnabled -> "24/7 Active • Voice Guard Ready"
+                    else -> "24/7 Background Engine Active • Standby"
                 }
                 AgentForegroundService.startOrRefresh(applicationContext, statusLabel)
             }
@@ -84,11 +103,16 @@ class KeepAliveWatchdogWorker(
 
         val notifGranted = WhatsAppNotificationService.isPermissionEnabled(applicationContext)
         val listenerBound = WhatsAppNotificationService.isBound()
-        if (KeepAlivePolicy.shouldRebindNotificationListener(waEnabled || keepAlive, notifGranted, listenerBound)) {
+        if (KeepAlivePolicy.shouldRebindNotificationListener(
+                waNotificationReplyEnabled = waNotifEnabled,
+                permissionGrantedInSettings = notifGranted,
+                isListenerBound = listenerBound
+            )
+        ) {
             WhatsAppNotificationService.requestRebindIfNeeded(applicationContext)
         }
 
-        if (KeepAlivePolicy.shouldStartWhatsAppBridgeOnWake(waEnabled)) {
+        if (KeepAlivePolicy.shouldStartWhatsAppBridgeOnWake(waWebEnabled)) {
             withContext(Dispatchers.Main) {
                 runCatching {
                     container.whatsAppWebBridge.ensureInitialized(loadIfNeeded = true)
@@ -97,7 +121,7 @@ class KeepAliveWatchdogWorker(
             }
         }
 
-        if (pendingWa.isNotEmpty()) {
+        if (pendingWa.isNotEmpty() && (waWebEnabled || waNotifEnabled)) {
             runCatching {
                 container.workScheduler.scheduleAllPendingWhatsApp(pendingWa)
                 container.whatsAppBotEngine.sweepDueScheduledDispatches()
@@ -105,6 +129,20 @@ class KeepAliveWatchdogWorker(
         }
 
         runCatching { container.whatsAppBotEngine.refreshNotificationStatus() }
+
+        if (settings?.autoCheckUpdatesEnabled == true) {
+            runCatching {
+                val pat = container.keyStore.getSecret(com.example.security.SecureKeyStore.SecretSlot.GITHUB_PAT)
+                val info = container.updateChecker.checkLatestRelease(
+                    repoSlug = settings.updateRepoSlug,
+                    githubToken = pat
+                ).getOrNull()
+                if (info != null && info.isUpdateAvailable && info.latestVersionCode > settings.lastNotifiedVersionCode) {
+                    container.updateChecker.postUpdateAvailableNotification(info)
+                    container.settingsStore.markUpdateVersionNotified(info.latestVersionCode)
+                }
+            }
+        }
         return Result.success()
     }
 }
@@ -133,13 +171,35 @@ class BootAndKeepAliveReceiver : BroadcastReceiver() {
 
                 val app = appCtx as? PersonalAiApplication
                 val settings = app?.container?.settingsStore?.settings?.first()
-                if (settings == null || settings.backgroundKeepAliveEnabled || settings.waBotEnabled) {
-                    AgentForegroundService.startOrRefresh(
-                        appCtx,
-                        if (settings?.waBotEnabled == true) "WhatsApp AI Bot & Background Engine Restored"
-                        else "Personal AI Computer Restored in Background"
-                    )
-                    WhatsAppNotificationService.requestRebindIfNeeded(appCtx)
+                if (settings != null) {
+                    com.example.accessibility.PersonalAiAccessibilityService.setVirtualHandsActive(settings.virtualHandsEnabled)
+                    WhatsAppNotificationService.isNotificationReplyEnabledFlag = settings.waNotificationReplyEnabled
+                }
+                val shouldRun = settings == null || KeepAlivePolicy.shouldKeepBackgroundDaemonAlive(
+                    keepAliveEnabled = settings.backgroundKeepAliveEnabled,
+                    waWebEnabled = settings.waWebEnabled,
+                    waNotificationReplyEnabled = settings.waNotificationReplyEnabled,
+                    virtualHandsEnabled = settings.virtualHandsEnabled,
+                    handsFreeVoiceEnabled = settings.voiceHandsFreeEnabled
+                )
+                if (shouldRun) {
+                    val label = when {
+                        settings?.waWebEnabled == true -> "24/7 Active • WhatsApp Web Live"
+                        settings?.waNotificationReplyEnabled == true -> "24/7 Active • Notification Quick-Reply"
+                        settings?.virtualHandsEnabled == true -> "24/7 Active • Virtual Hands Ready"
+                        else -> "Personal AI Computer Restored in Background"
+                    }
+                    AgentForegroundService.startOrRefresh(appCtx, label)
+                    if (settings?.waNotificationReplyEnabled == true) {
+                        WhatsAppNotificationService.requestRebindIfNeeded(appCtx)
+                    }
+                    if (settings?.waWebEnabled == true) {
+                        withContext(Dispatchers.Main) {
+                            runCatching {
+                                app?.container?.whatsAppWebBridge?.ensureInitialized(loadIfNeeded = true)
+                            }
+                        }
+                    }
                 }
             } finally {
                 pendingResult.finish()

@@ -120,6 +120,8 @@ fun WhatsAppBotScreen(
     observeChatMessages: (String) -> Flow<List<WhatsAppMessageEntity>>,
     onRefreshStatus: () -> Unit,
     onToggleMaster: (Boolean) -> Unit,
+    onToggleWaWeb: (Boolean) -> Unit = onToggleMaster,
+    onToggleNotifQuickReply: (Boolean) -> Unit = {},
     onSaveGlobalRules: (Boolean, Boolean, Boolean, Boolean, Boolean, String, String?, String?, Boolean?, Boolean?) -> Unit,
     onSaveAdvancedConfig: (
         Boolean?,
@@ -230,10 +232,11 @@ fun WhatsAppBotScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Master Control & Zero-Latency Brain Header
+        // 1. Separate WhatsApp Web 24/7 & Notification Quick-Reply Controls
         item {
+            val anyWaActive = settings.waWebEnabled || settings.waNotificationReplyEnabled
             GlassOsCard(
-                borderColor = if (settings.waBotEnabled) EmeraldPulse.copy(alpha = 0.5f)
+                borderColor = if (anyWaActive) EmeraldPulse.copy(alpha = 0.5f)
                 else MaterialTheme.colorScheme.outlineVariant
             ) {
                 Row(
@@ -247,29 +250,60 @@ fun WhatsAppBotScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Filled.SmartToy,
-                            contentDescription = "WhatsApp AI Bot",
-                            tint = if (settings.waBotEnabled) EmeraldPulse else MaterialTheme.colorScheme.onSurfaceVariant,
+                            contentDescription = "WhatsApp Web 24/7",
+                            tint = if (settings.waWebEnabled) EmeraldPulse else MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(28.dp)
                         )
                         Spacer(Modifier.width(10.dp))
                         Column {
                             Text(
-                                text = "WhatsApp AI Management Bot",
+                                text = "WhatsApp Web 24/7 (Non-Stop)",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = if (settings.waBotEnabled) "Active • Sub-second AI & Moderation"
-                                else "Paused • Switch ON to auto-manage",
+                                text = if (settings.waWebEnabled) "24/7 Live • স্ক্রিন বন্ধ থাকলেও চলবে"
+                                else "বন্ধ • শুধু WA Web চালাতে ON করুন",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
                     Switch(
-                        checked = settings.waBotEnabled,
-                        onCheckedChange = onToggleMaster,
+                        checked = settings.waWebEnabled,
+                        onCheckedChange = onToggleWaWeb,
                         modifier = Modifier.testTag("wa_master_switch")
+                    )
+                }
+
+                Spacer(Modifier.height(8.dp))
+                androidx.compose.material3.HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                Spacer(Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Notification Quick-Reply (আলাদা)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = if (settings.waNotificationReplyEnabled)
+                                "চালু • শুধু ফোনের নোটিফিকেশন থেকে দ্রুত রিপ্লাই দেবে"
+                            else "বন্ধ • WhatsApp Web ২৪/৭ ও Virtual Hands থেকে আলাদা",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = settings.waNotificationReplyEnabled,
+                        onCheckedChange = onToggleNotifQuickReply,
+                        modifier = Modifier.testTag("wa_notif_reply_switch")
                     )
                 }
 
@@ -286,11 +320,13 @@ fun WhatsAppBotScreen(
                     StatusBadge(label = linkStatus.label, color = linkColor)
                     StatusBadge(
                         label = when {
-                            waNotificationBound -> "BG Listener: Active"
-                            waState.notificationAccessGranted -> "BG Listener: Rebinding"
-                            else -> "BG Listener: Off"
+                            !settings.waNotificationReplyEnabled -> "Notif Reply: OFF"
+                            waNotificationBound -> "Notif Reply: Active"
+                            waState.notificationAccessGranted -> "Notif Reply: Rebinding"
+                            else -> "Notif Access: Off"
                         },
                         color = when {
+                            !settings.waNotificationReplyEnabled -> MaterialTheme.colorScheme.onSurfaceVariant
                             waNotificationBound -> EmeraldPulse
                             waState.notificationAccessGranted -> AmberWarning
                             else -> CoralAlert
@@ -333,7 +369,7 @@ fun WhatsAppBotScreen(
                     )
                 }
 
-                val hasNoReplyTargets = settings.waBotEnabled &&
+                val hasNoReplyTargets = (settings.waWebEnabled || settings.waNotificationReplyEnabled) &&
                     ((settings.waWhitelistOnlyMode && chats.none { it.autoReplyEnabled }) ||
                         (!settings.waWhitelistOnlyMode && !settings.waDefaultAutoReplyDm && !settings.waDefaultAutoReplyGroup && chats.none { it.autoReplyEnabled }))
                 if (hasNoReplyTargets) {

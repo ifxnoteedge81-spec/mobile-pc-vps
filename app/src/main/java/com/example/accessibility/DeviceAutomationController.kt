@@ -40,6 +40,11 @@ class DeviceAutomationController(private val context: Context) {
     }
 
     private fun requireVirtualHandsService(): Result<PersonalAiAccessibilityService> {
+        if (!PersonalAiAccessibilityService.isVirtualHandsEnabledFlag) {
+            return Result.failure(
+                IllegalStateException("Virtual Hands এখন OFF করা আছে। ফোনের স্ক্রিনে অ্যাকশন চালাতে চাইলে Virtual Hands সুইচটি ON করুন।")
+            )
+        }
         val svc = PersonalAiAccessibilityService.instance
         if (svc != null) return Result.success(svc)
         val health = refreshAccessibilityStatus()
