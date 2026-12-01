@@ -1346,6 +1346,19 @@ class AgentCoreUnitTest {
                 virtualHandsEnabled = true
             )
         )
+        val webOnlySettings = com.example.storage.AppSettings(
+            waWebEnabled = true,
+            waNotificationReplyEnabled = false
+        )
+        assertTrue(com.example.whatsapp.WhatsAppBotEngine.isSourceChannelEnabled("WA_WEB", webOnlySettings))
+        assertTrue(!com.example.whatsapp.WhatsAppBotEngine.isSourceChannelEnabled("NOTIFICATION", webOnlySettings))
+
+        val notifOnlySettings = com.example.storage.AppSettings(
+            waWebEnabled = false,
+            waNotificationReplyEnabled = true
+        )
+        assertTrue(!com.example.whatsapp.WhatsAppBotEngine.isSourceChannelEnabled("WA_WEB", notifOnlySettings))
+        assertTrue(com.example.whatsapp.WhatsAppBotEngine.isSourceChannelEnabled("NOTIFICATION", notifOnlySettings))
 
         // 2. Human 1st-person "আমি" clone defaults & legacy robotic sanitization
         val persona = com.example.storage.AppSettings.DEFAULT_HUMAN_PERSONA

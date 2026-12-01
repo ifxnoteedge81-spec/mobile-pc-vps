@@ -155,6 +155,7 @@ class WhatsAppBotEngine(
         scope.launch(Dispatchers.IO) {
             runCatching {
                 val settings = settingsStore.settings.first()
+                if (!settings.waWebEnabled) return@runCatching
                 chats.forEach { synced ->
                     val existing = repository.getWhatsAppChatByKey(synced.chatKey)
                     val updated = if (existing == null) {
@@ -277,13 +278,17 @@ class WhatsAppBotEngine(
                 return
             }
 
+            val settings = settingsStore.settings.first()
+            if (!isSourceChannelEnabled(message.sourceChannel, settings)) {
+                return
+            }
+
             // 2. Story Handling (`status@broadcast`)
             if (message.isStory || jidLower.contains("status@broadcast")) {
                 handleIncomingStory(message, startedAt)
                 return
             }
 
-            val settings = settingsStore.settings.first()
             val effectiveOwnerPhone = settings.waOwnerPhone.ifBlank { webBridge.detectedOwnerPhone.value }
             val isOwner = WaAccessGuard.isOwnerMessage(
                 message = message,
@@ -390,13 +395,6 @@ class WhatsAppBotEngine(
             )
 
             seedContextLinesIfFresh(chat.chatKey, message, bodyClean, startedAt)
-
-            val channelEnabled = if (message.sourceChannel == "NOTIFICATION") {
-                settings.waNotificationReplyEnabled
-            } else {
-                settings.waWebEnabled
-            }
-            if (!channelEnabled) return
 
             // 7. Strict Owner-Only Dot Commands (`.ping`, `.ai`, `.gemini`, `.autoreply`, `.antilink`, `.groupai`, `.cmd`)
             if (parsedCmd != null) {
@@ -901,7 +899,7 @@ class WhatsAppBotEngine(
 
     private suspend fun handleIncomingStory(message: WaIncomingMessage, startedAt: Long) {
         val settings = settingsStore.settings.first()
-        if (!settings.waWebEnabled && !settings.waNotificationReplyEnabled) return
+        if (!isSourceChannelEnabled(message.sourceChannel, settings)) return
         val poster = message.posterJidOrName.ifBlank { message.senderName }.trim()
         if (poster.isBlank()) return
 
@@ -1776,6 +1774,16 @@ class WhatsAppBotEngine(
         }
         if (processedSelfMsgIds.size > 250) {
             processedSelfMsgIds.entries.removeIf { now - it.value > 10 * 60_000L }
+        }
+    }
+
+    companion object {
+        fun isSourceChannelEnabled(sourceChannel: String, settings: AppSettings): Boolean {
+            return if (sourceChannel == "NOTIFICATION") {
+                settings.waNotificationReplyEnabled
+            } else {
+                settings.waWebEnabled
+            }
         }
     }
 }
